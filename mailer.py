@@ -51,12 +51,15 @@ def load_config():
         "user": sm.get("smtp_user"), "password": sm.get("smtp_password"),
     }
 
-def send_email(to_email, subject, html_body, reply_to=None, attachments=None, owner=False, cc=None):
+def send_email(to_email, subject, html_body, reply_to=None, attachments=None, owner=False, cc=None,
+               headers=None):
     """attachments: optional list of (filename, data_bytes, mime_type),
     e.g. ("Deposit-Receipt.pdf", b"...", "application/pdf").
     owner=True marks an owner notification already addressed to Simon (approval emails, self check-ins,
     alerts): no safe-mode reroute and no [SAFE ->] subject tag - it is never a client email.
-    cc: optional extra recipient(s) (str or list) copied on the send; dropped when safe-mode reroutes."""
+    cc: optional extra recipient(s) (str or list) copied on the send; dropped when safe-mode reroutes.
+    headers: optional {"Message-ID"|"In-Reply-To"|"References": value} for RFC 5322 threading.
+             Returns the Message-ID actually set, so the caller can store a thread anchor."""
     cfg = load_config()
     if not cfg["user"] or not cfg["password"]:
         raise RuntimeError("SMTP not configured yet (private.config smtp_user / smtp_password).")
@@ -74,6 +77,22 @@ def send_email(to_email, subject, html_body, reply_to=None, attachments=None, ow
         msg["Cc"] = cc if isinstance(cc, str) else ", ".join(cc)
     msg["Reply-To"] = reply_to or cfg["from_email"]
     msg["Subject"] = subj
+    # ─── RFC 5322 THREADING ─────────────────────────────────────────────────────
+    # ⚠⚠ AN ALLOW-LIST, NOT A PASS-THROUGH DICT. An arbitrary caller-supplied header map is a
+    #    header-injection surface; only these three can ever be set from here.
+    # ⚠⚠ EACH ONE IS DELETED FIRST, because EmailMessage.__setitem__ APPENDS rather than
+    #    replaces. Two Message-ID headers on one message is worse than none - receivers differ on
+    #    which they honour, so a thread would split unpredictably.
+    # ⚠ CR/LF is stripped before the value goes near a header, so a smuggled newline cannot
+    #   inject a header of its own. Values here come from our own code today, not from a client,
+    #   but the cost of the guard is one regex.
+    for _hk in ("Message-ID", "In-Reply-To", "References"):
+        _hv = (headers or {}).get(_hk)
+        if not _hv: continue
+        _hv = re.sub(r"[\r\n]+", " ", str(_hv)).strip()
+        if not _hv: continue
+        del msg[_hk]
+        msg[_hk] = _hv
     # embed the signature card image inline (Content-ID) -> no "display images" prompt
     inline = []
     if _CARD_URL in html_body and os.path.exists(_CARD_LOCAL):
@@ -95,8 +114,11 @@ def send_email(to_email, subject, html_body, reply_to=None, attachments=None, ow
     with smtplib.SMTP_SSL(cfg["host"], cfg["port"], context=ctx) as smtp:
         smtp.login(cfg["user"], cfg["password"])
         smtp.send_message(msg)
+    # message_id is additive: callers read named keys, and the thread anchor has to come back from
+    # the send rather than be guessed, because this is where it was actually set.
     return {"routed_to": real_to, "safe_mode": cfg["safe_mode"],
-            "attachments": [a[0] for a in (attachments or [])]}
+            "attachments": [a[0] for a in (attachments or [])],
+            "message_id": msg.get("Message-ID")}
 
 if __name__ == "__main__":
     # smoke test: send a sample to yourself (safe-mode routes to you anyway)

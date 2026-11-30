@@ -1085,6 +1085,92 @@ def _save_cue(cur, deal_id, st, *keys):
                         "where id=%s",
                         ([k], json.dumps(v), deal_id))
 
+# ─── EMAIL THREADS: pictures and trivia are SEPARATE conversations ─────────────────────
+# Simon 2026-11-29: "i want to separate the trivia requests and photo requests into different
+# threads, so they are each a todo in the persons inbox (so to speak)."
+#
+# ⚠⚠⚠ A SHARED SUBJECT LINE THREADS NOTHING. Gmail groups by subject, most clients do not, and
+#    none of them treats it as authoritative. Threading is RFC 5322: a Message-ID on the first
+#    email of a conversation, then In-Reply-To and References pointing back at it on every
+#    follow-up. Before 2026-11-30 this system set NO such header anywhere in any repo, so every
+#    email it has ever sent was its own thread.
+# ⚠⚠ ANCHORED ON THE FIRST EMAIL OF THE THREAD, NEVER CHAINED. Every follow-up points at the
+#    SAME id rather than at its immediate predecessor, which keeps one flat conversation and means
+#    a cancelled or skipped middle email cannot break the chain. The anchor is whatever sent first
+#    on that thread rather than literally the ask, so a thread that starts at a chase still threads.
+# ⚠ Stored in cue_state._thread = {"pics": "<id>", "triv": "<id>"}, written with _save_cue like
+#   any other key. NOT a column: build/db is not version controlled, so a column would have to be
+#   pasted in by hand and would be silently absent after a restore from an older dump.
+# MIRRORED in vercel-send/api/_custthread.js - approve-email.js sends every FLAG-mode email, so a
+# copy missing there means the approval path threads nothing while the auto path does.
+CUST_THREADS = {"cust_pics_ask": "pics", "cust_pics_nudge30": "pics",
+                "cust_pics_chase14": "pics", "cust_pics_last7": "pics",
+                "cust_triv_ask": "triv", "cust_triv_nudge30": "triv",
+                "cust_triv_chase14": "triv", "cust_triv_last7": "triv"}
+# ⚠ Must be a domain we genuinely send as. A Message-ID whose domain does not match the envelope
+#   is a spam signal, and Zoho signs for thesimonshow.com.
+MSGID_HOST = "thesimonshow.com"
+
+def _thread_anchor(st, thread):
+    t = st.get("_thread")
+    return (t or {}).get(thread) if isinstance(t, dict) else None
+
+def _thread_headers(deal_id, st, key):
+    """(headers, anchor_to_store) for this send.
+
+    anchor_to_store is non-None only when THIS send is starting the thread, so the caller stores it
+    AFTER a send that actually went - storing it first would anchor the thread on an email that
+    never left.
+    """
+    th = CUST_THREADS.get(key)
+    if not th:
+        return {}, None
+    mine = "<cust-%s-%s-%s@%s>" % (th, str(deal_id)[:8], secrets.token_hex(8), MSGID_HOST)
+    anchor = _thread_anchor(st, th)
+    h = {"Message-ID": mine}
+    if anchor:
+        h["In-Reply-To"] = anchor
+        h["References"] = anchor
+    return h, (None if anchor else mine)
+
+def _quote_ask(st, key):
+    """The original ask quoted under a horizontal rule, for the PICTURE follow-ups.
+
+    Simon wrote the instruction into the nudge itself (2026-11-30: "then put a horizontal line, and
+    a copy of the original email I sent") and then answered "All three follow-ups" when asked how
+    far it goes.
+    ⚠ THE ASK, not the previous email: his word was "original". Quoting the predecessor instead
+      would nest three deep by the last call.
+    ⚠ THE STORED BODY, which is the exact text that client received. Re-rendering the template
+      would show TODAY's merge values - a different deadline, a different photo count - under a
+      heading that claims to be what was sent.
+    ⚠ PICTURES ONLY. His answer named the picture follow-ups; he has not been asked about the
+      trivia thread, so it carries nothing rather than something he never approved.
+    """
+    th = CUST_THREADS.get(key)
+    if th != "pics" or key.endswith("_ask"):
+        return ""
+    ask = st.get("cust_pics_ask")
+    body = (ask or {}).get("body") if isinstance(ask, dict) else None
+    if not body:
+        return ""
+    return ('<br><br><hr style="border:none;border-top:1px solid #dadce0;margin:20px 0">'
+            '<div style="color:#5f6368;font-size:12px;margin-bottom:10px">My original note:</div>'
+            + body)
+
+def _store_thread_anchor(cur, deal_id, st, thread, msgid):
+    """Record the anchor for a thread, after a send that went. Never overwrites an existing one."""
+    if not (thread and msgid):
+        return
+    t = st.get("_thread")
+    t = dict(t) if isinstance(t, dict) else {}
+    if t.get(thread):
+        return
+    t[thread] = msgid
+    st["_thread"] = t
+    _save_cue(cur, deal_id, st, "_thread")
+
+
 def _claim_dispatch(cur, deal_id, key):
     """Bulletproof idempotency shared with the instant send-now endpoint. Returns True if THIS run is the
     first to claim (deal_id, key) - send it - or False if it was already dispatched (skip). Immune to
@@ -1749,10 +1835,20 @@ def main():
         _cc=_deal_cc(d, body, CB, to)
         print(f"  -> {to}{('  cc:'+_cc) if _cc else ''}  |  [{key}]  {subj[:70]}")
         if SEND and _cad_ok:
+            # THREADING: pictures and trivia are separate conversations, so a follow-up carries
+            # In-Reply-To/References back to that thread's first email. A non-cust key gets {} and
+            # "" here, i.e. byte-identical behaviour to before.
+            _th, _anchor = _thread_headers(d["id"], st, key)
+            body = body + _quote_ask(st, key)
+            _sent_r = None
             if _claim_dispatch(cur, d["id"], (st.get(key) or {}).get("dispatch_id") or key):
-                mailer.send_email(to, subj, body, cc=_deal_cc(d, body, CB, to))
+                # cc=_cc rather than a second _deal_cc call: the printed cc is then provably the
+                # one used, and the quoted ask cannot change it (it carries no signing link).
+                _sent_r = mailer.send_email(to, subj, body, cc=_cc, headers=_th)
             else:
                 print("     (already dispatched - skipping)")
+            if _anchor and _sent_r is not None:
+                _store_thread_anchor(cur, d["id"], st, CUST_THREADS.get(key), _anchor)
             ne={**(st.get(key) or {}), "sent":TODAY.isoformat(), "sent_at":_now_iso()}; ne.pop("blocked",None)
             _archive_sent(cur, d["id"], key, to, subj, body, ne["sent_at"]); st[key]=_strip_heavy(ne)
             _save_cue(cur, d["id"], st, key)
@@ -2000,8 +2096,15 @@ def main():
                         pass
                     continue
                 # the entry's own cc (nothing writes one today) OR the deal's secondary contact
-                mailer.send_email(to, subj, body, owner=no_safe, attachments=atts,
-                                  cc=(cc or _deal_cc(d, body, CB, to)))
+                # ⚠ cc is decided BEFORE the quoted ask is appended, so the body the signing-link
+                #   test sees is the body every other sweep has shown it.
+                _cc2 = (cc or _deal_cc(d, body, CB, to))
+                _th, _anchor = _thread_headers(d["id"], st, key)
+                body = body + _quote_ask(st, key)
+                _sent_r = mailer.send_email(to, subj, body, owner=no_safe, attachments=atts,
+                                            cc=_cc2, headers=_th)
+                if _anchor and _sent_r is not None:
+                    _store_thread_anchor(cur, d["id"], st, CUST_THREADS.get(key), _anchor)
             else:
                 print("     (already dispatched by the instant channel - skipping)")
             ne={**_ent, "sent":TODAY.isoformat(), "sent_at":_now_iso()}; ne.pop("send_now",None); ne.pop("claimed",None)
@@ -2044,10 +2147,18 @@ def main():
         _cc=_deal_cc(d, body, CB, to)
         print(f"  -> [unblocked] {to}{('  cc:'+_cc) if _cc else ''}  |  [{key}]  {subj[:60]}")
         if SEND:
+            # THREADING: pictures and trivia are separate conversations, so a follow-up carries
+            # In-Reply-To/References back to that thread's first email. A non-cust key gets {} and
+            # "" here, i.e. byte-identical behaviour to before.
+            _th, _anchor = _thread_headers(d["id"], st, key)
+            body = body + _quote_ask(st, key)
+            _sent_r = None
             if _claim_dispatch(cur, d["id"], (st.get(key) or {}).get("dispatch_id") or key):
-                mailer.send_email(to, subj, body, cc=_deal_cc(d, body, CB, to))
+                _sent_r = mailer.send_email(to, subj, body, cc=_cc, headers=_th)
             else:
                 print("     (already dispatched - skipping)")
+            if _anchor and _sent_r is not None:
+                _store_thread_anchor(cur, d["id"], st, CUST_THREADS.get(key), _anchor)
             ne={**(st.get(key) or {}), "sent":TODAY.isoformat(), "sent_at":_now_iso()}; ne.pop("blocked",None); ne.pop("send_now",None)
             _archive_sent(cur, d["id"], key, to, subj, body, ne["sent_at"]); st[key]=_strip_heavy(ne)
             _save_cue(cur, d["id"], st, key)
