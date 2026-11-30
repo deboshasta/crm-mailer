@@ -10,6 +10,7 @@ gating or offset changes in send_due.py, this email changes with it on the next 
 Runs once a day from stage-ladder-digest.yml. Dry-run by default; --send emails it.
 """
 import sys, html, datetime
+import msg
 from db import connect
 import send_due, mailer
 
@@ -69,7 +70,9 @@ def main():
     counts = {r[0]: r[1] for r in cur.fetchall()}
     cur.execute("select key, subject from templates where active=true")
     TPL = {r[0]: r[1] for r in cur.fetchall()}
-    c.close()
+    # ⚠ The connection used to be closed here. msg.deliver() needs one at the END of this run, and
+    #   pie.py records the same correction for three of the four nags: a helper handed a closed
+    #   connection writes nothing and says so only in a swallowed exception.
 
     withl = [s for s in STAGES if ladder_for(s[0])]
     without = [s for s in STAGES if not ladder_for(s[0])]
@@ -141,11 +144,38 @@ def main():
             f.write(body)
         print("wrote preview ->", path)
 
+    # ⚠⚠ A SINGLETON (Simon, 2026-11-30): "other things i want to only hav eone copy of: smcrm
+    #    stages and ladders". The key is constant, so today's digest REPLACES yesterday's and
+    #    arrives unread - his inbox was carrying one of these per day (five were visible on one
+    #    page of it the day this shipped).
+    summary = ("%s - %d deals across %d stages, %d with no ladder"
+               # ⚠ NEVER %-d or %#d here: %-d is a glibc extension that raises
+               #   "Invalid format string" on Windows, and %#d only works on Windows. This runs on
+               #   Ubuntu in Actions and gets dry-run here, so the day is formatted by hand.
+               % (TODAY.strftime("%a %b ") + str(TODAY.day),
+                  total, len(STAGES), len(without)))
+
     if "--send" in sys.argv:
-        r = mailer.send_email(mailer.OWNER_ADDR, "Stages & ladders", body)
-        print("emailed digest ->", r["routed_to"])
+        got = {}
+
+        def _email():
+            got["r"] = mailer.send_email(mailer.OWNER_ADDR, "Stages & ladders", body)
+
+        mid, emailed = msg.deliver(
+            c, "stages", "Stages & ladders", _email,
+            summary=summary, body_html=body, singleton="stages",
+            url=CRM_BASE, label="the stages & ladders digest")
+        if emailed and got.get("r"):
+            print("emailed digest ->", got["r"]["routed_to"])
     else:
-        print("(dry-run; pass --send to email)")
+        print("(dry-run; pass --send to publish the CRM message and, if the switch is off, email)")
+        print("  would publish: Stages & ladders |", summary)
+        print("  singleton key: stages  (replaces the previous one)")
+
+    try:
+        c.close()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
