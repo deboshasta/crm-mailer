@@ -918,6 +918,12 @@ def merge_values(deal, contact):
     #   poster talk. The fail-safe direction: an email never promises a poster it has not
     #   been told about. Mirrored by `_cond_poster` in app.js and run-due.js.
     V["_cond_poster"]              = deal.get("has_poster") is True
+    # The >30 / <=30 day fork the round-two templates use: the far version promises a nudge on
+    # {{RemindDate}}, the near version prints the {{Deadline}} in bold instead. Distinct from
+    # _cond_far60 above, which is the RETIRED 60-day variant and stays until the old
+    # customization_* cues are retired. Mirrored by _cond_far30 in app.js and run-due.js.
+    V["_cond_far30"]               = bool(_show_far and (_show_far - TODAY).days > CUST_NUDGE_DAYS)
+    V["_cond_near30"]              = bool(_show_far) and not V["_cond_far30"]
     V["_cond_deposit_unpaid"]      = bool(deal.get("deposit_amount")) and deal.get("deposit_status") != "paid"
     _dep_amt = float(deal.get("deposit_amount") or 0)
     _app_fee = float(deal.get("amount") or 0)
@@ -996,7 +1002,23 @@ def _lists_and_breaks(s):
 # they never register as merge fields or as "missing required" fields. Mirrored in app.js _conditionalBlocks.
 _COND_RE = re.compile(r"\{\{#(\w+)\}\}(.*?)\{\{/\1\}\}", re.S)
 def _conditional_blocks(raw, V):
-    out = _COND_RE.sub(lambda m: (m.group(2) if V.get("_cond_" + m.group(1)) else ""), raw or "")
+    # ⚠⚠ RESOLVED REPEATEDLY, BECAUSE ONE re.sub PASS CANNOT REACH A NESTED BLOCK. re.sub never
+    #    rescans its own replacement, so on
+    #        {{#photos_both}} .. {{#poster}} .. {{/poster}} .. {{/photos_both}}
+    #    a single pass keeps the outer block's content verbatim and emits the LITERAL {{#poster}}
+    #    and {{/poster}} tags straight to the client. The round-two customization templates nest
+    #    the poster fork inside each photo fork, so this loop is load-bearing, not tidiness.
+    # ⚠ It terminates because every pass removes at least one tag pair; the cap is belt and braces.
+    # ⚠ A FALSE outer block still drops its inner tags with it, in pass one, which is what makes
+    #   the nesting safe in the direction that matters: no poster talk can survive a dropped fork.
+    # ⚠ Proved INERT on every existing template (they do not nest) before it shipped.
+    # MIRRORED in web/app.js `_conditionalBlocks` and vercel-send/api/run-due.js - all three render
+    # templates, so all three need this or one sender leaks tag text the others do not.
+    out = raw or ""
+    for _ in range(6):
+        nxt = _COND_RE.sub(lambda m: (m.group(2) if V.get("_cond_" + m.group(1)) else ""), out)
+        if nxt == out: break
+        out = nxt
     return re.sub(r"\n{3,}", "\n\n", out)   # collapse the blank-line gap a dropped block can leave
 
 def render_html(raw, V, signature):
