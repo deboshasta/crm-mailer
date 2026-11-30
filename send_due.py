@@ -298,6 +298,14 @@ CUST_ASK_KEYS = ("customization_request", "customization_remind_60",
 # How far out a show has to be for the ask to carry the "I'll nudge you nearer the date" wording,
 # and therefore for that nudge to be owed at all. Mirrored by CUST_FAR_DAYS in app.js.
 CUST_FAR_DAYS = 60
+# The 30-day nudge and the deadline printed in the ask once a show is inside that window
+# (Simon 2026-11-29). {{RemindDate}} is show - CUST_NUDGE_DAYS, {{Deadline}} is show -
+# CUST_DEADLINE_DAYS. Mirrored by the same names in app.js; change BOTH.
+# ⚠ CUST_DEADLINE_DAYS is now described to the CLIENT as when Simon sends things to the
+#   printer (his own wording, 2026-11-30), so it is a claim about a real supplier's lead time
+#   rather than a soft ask. Moving it moves what every one of the eight emails promises.
+CUST_NUDGE_DAYS = 30
+CUST_DEADLINE_DAYS = 5
 
 
 def _flag_suppressed(key, d):
@@ -750,6 +758,14 @@ def _d(v):
     if v is None: return None
     if isinstance(v,(datetime.date,datetime.datetime)): return v.date() if isinstance(v,datetime.datetime) else v
     return datetime.date.fromisoformat(str(v)[:10])
+# "Mon Dec 12" - the format Simon asked for on {{Deadline}} and {{RemindDate}}
+# (2026-11-29: "a deadline in bold with the date 5 days before their event in mon Dec 12
+# format"). Mirror of _custDateShort in app.js and _custDateShort in run-due.js.
+def _cust_date_short(v, offset_days):
+    d = _d(v)
+    if not d: return ""
+    d = d + datetime.timedelta(days=offset_days)
+    return f"{WD[d.weekday()][:3]} {MO[d.month-1][:3]} {d.day}"
 def _num(v):
     try: return f"{float(v):,.0f}"
     except: return ""
@@ -856,6 +872,14 @@ def merge_values(deal, contact):
         "ProposalSubject": deal.get("occasion") or "your event",
         "ThreadSubject": deal.get("occasion") or "your event",
         "LastShowYear": "",
+        # The deadline and the nudge date, both derived from show_date. NOT columns, so they
+        # are deliberately absent from app.js MERGE_FIELDS: a derived token is click-to-edit
+        # as TEXT on one document, never written back to a deal.
+        "Deadline": _cust_date_short(deal.get("show_date"), -CUST_DEADLINE_DAYS),
+        "RemindDate": _cust_date_short(deal.get("show_date"), -CUST_NUDGE_DAYS),
+        # OWNER-FACING ONLY, for the day-before warning. A client email must use
+        # ClientFirstName or ClientFullName; this one names the client to SIMON.
+        "ClientName": _cap_full(contact),
     }
     # conditional-section flag: trivia is asked only when required and not already received (see _conditional_blocks)
     V["_cond_trivia"] = (deal.get("require_trivia") is not False) and not deal.get("trivia_received_at")
@@ -885,6 +909,15 @@ def merge_values(deal, contact):
     V["_cond_photos_goh_only"]     = _pics_out and (_goh > 0 and _guest <= 0)
     V["_cond_photos_both"]         = _pics_out and (_goh > 0 and _guest > 0)
     V["_cond_photos_guests_only"]  = _pics_out and (_goh <= 0 and _guest > 0)
+    # ⚠⚠ THE POSTER FORK, and it is driven by deals.has_poster ALONE - never by the presence
+    #    of a guest-of-honour ask. Measured on Simon's own 2026-11-29 picks: of the four
+    #    upcoming shows that ask for a guest-of-honour photo, Vincent Novelli has NO poster.
+    #    So a guest of honour cannot stand in for a poster, which is what the round-one
+    #    templates quietly assumed - every guest-of-honour line in them promised one.
+    # ⚠ `is True`, so the unanswered state (null, which is 567 of 584 deals) renders NO
+    #   poster talk. The fail-safe direction: an email never promises a poster it has not
+    #   been told about. Mirrored by `_cond_poster` in app.js and run-due.js.
+    V["_cond_poster"]              = deal.get("has_poster") is True
     V["_cond_deposit_unpaid"]      = bool(deal.get("deposit_amount")) and deal.get("deposit_status") != "paid"
     _dep_amt = float(deal.get("deposit_amount") or 0)
     _app_fee = float(deal.get("amount") or 0)
@@ -1338,7 +1371,7 @@ def main():
             "performer_id","commission_amount","proposal_sent_at","photos_received_at","photos_notified_at",
             "deal_name","cue_state","stage_changed_at","created_at","primary_contact_id","gcal_url",
             "deposit_status","deposit_paid_at","require_trivia","send_stage_intro","photo_goh_limit","photo_guest_limit",
-            "last_client_reply_at","secondary_contact_id"]
+            "last_client_reply_at","secondary_contact_id","has_poster"]
     # EGRESS: fetch only deals this run can act on (was: all 512 rows incl. every cue_state, ~1MB/run).
     # Kept sets (mirror every pass below — update BOTH when adding a pass):
     #   * CUE stages (incl. gcal/w9/gig check-ins/magic-castle-cw subsets of these)
