@@ -7,6 +7,7 @@ Runs from the blocked-digest workflow (same daily cron)."""
 import sys, html
 from db import connect
 import mailer
+import msg
 
 def _esc(s):
     return html.escape("" if s is None else str(s))
@@ -15,10 +16,13 @@ def main():
     c = connect(); cur = c.cursor()
     cur.execute("select ts, source, message, deal_id from error_log "
                 "where ts >= now() - interval '24 hours' order by ts desc")
-    rows = cur.fetchall(); c.close()
+    rows = cur.fetchall()
+    # ⚠ c used to be closed here. msg.deliver() needs it at the end of the run; it is
+    #   closed at every exit below instead.
     print("errors in last 24h:", len(rows))
     if not rows:
         print("(nothing to report)")
+        c.close()
         return
 
     items = []
@@ -39,11 +43,26 @@ def main():
             'deposit-checkout, send-now, mailer. (SMS escalation for the critical ones waits on the SMS '
             'foundation.)</p></div>') % (len(rows), "".join(items))
 
+    _subj = "%d error(s) in the last 24h" % len(rows)
     if "--send" in sys.argv:
-        r = mailer.send_email("simon@thesimonshow.com", "%d error(s) in the last 24h" % len(rows), body, owner=True)
-        print("emailed ->", r.get("routed_to"))
+        _got = {}
+
+        def _email():
+            _got["r"] = mailer.send_email("simon@thesimonshow.com", _subj, body, owner=True)
+
+        # ⚠ severity alert, but NOT an OUTAGE_KINDS kind: these are logged errors the system
+        #   survived, not the mailer being down. The outage kinds are the ones that keep emailing.
+        _mid, _sent = msg.deliver(
+            c, "errors", _subj, _email,
+            summary="logged by the webhooks, the mailer and send-now",
+            body_html=body, singleton="errors", severity="alert",
+            label="the error digest")
+        if _sent and _got.get("r"):
+            print("emailed ->", _got["r"].get("routed_to"))
     else:
-        print("(dry-run; pass --send to email)")
+        print("(dry-run; pass --send)")
+        print("  would publish: %s" % _subj)
+    c.close()
 
 if __name__ == "__main__":
     main()

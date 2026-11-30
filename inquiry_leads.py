@@ -15,6 +15,7 @@ import sys, json, html, datetime
 from db import connect
 import mailer
 import pie
+import msg
 import tz
 
 SEND = "--send" in sys.argv
@@ -74,6 +75,16 @@ def main():
     _pie = [{"id": pie.item_id("leads", did), "title": who, "deal_id": did,
              "sub": "still in leads - %s" % when, "url": crm} for (did, who, when, crm) in standing]
     _published = pie.publish(c, "leads", _pie)
+    # ⚠⚠ PUBLISHED FROM _pie, NOT FROM `due`. A few lines below, `due` is emptied outright when
+    #    the switch is on - so building the CRM messages from it would publish nothing at all on
+    #    exactly the runs that matter. _pie is every lead still sitting in inquiries.
+    # ⚠ Singleton PER LEAD, so a lead that sits there for a week is one message that refreshes,
+    #   not seven. A refresh makes it unread again, which is the nag doing its job.
+    if SEND:
+        for _i in _pie:
+            msg.put(c, "leads", "New lead still in inquiries: %s" % _i["title"],
+                    _i.get("sub"), None, singleton="leads:%s" % _i["deal_id"],
+                    deal_id=_i["deal_id"], url=_i.get("url"))
     # ⚠⚠ LEADS NEVER EMAIL - BUBBLE ONLY (Simon 2026-10-28: "this kind of email should go to
     #    pie control as a bubble - never email"). This is the ONE published kind with no ack-based
     #    email fallback, and four things make that safe rather than a hole:

@@ -17,6 +17,7 @@ import sys, re, html, datetime
 from db import connect
 import mailer
 import pie
+import msg
 
 CRM_BASE = "https://crm.thesimonshow.com"
 
@@ -155,13 +156,24 @@ def main():
             f.write(body)
         print("wrote preview ->", path)
 
+    _n = len(rows)
+    _subj = "%d deposit%s the client says was sent - still unpaid" % (_n, '' if _n == 1 else 's')
     if "--send" in sys.argv:
-        n = len(rows)
-        subj = "%d deposit%s the client says was sent - still unpaid" % (n, '' if n == 1 else 's')
-        r = mailer.send_email(mailer.OWNER_ADDR, subj, body)
-        print("emailed nag ->", r["routed_to"])
+        _got = {}
+
+        def _email():
+            _got["r"] = mailer.send_email(mailer.OWNER_ADDR, _subj, body)
+
+        _mid, _sent = msg.deliver(
+            c, "deposit", _subj, _email,
+            summary="cheques claimed but not banked - this one runs weekly",
+            body_html=body, singleton="depmail", severity="warn",
+            label="the deposit-mailed nag")
+        if _sent and _got.get("r"):
+            print("emailed nag ->", _got["r"]["routed_to"])
     else:
-        print("(dry-run; pass --send to email)")
+        print("(dry-run; pass --send)")
+        print("  would publish: %s" % _subj)
     c.close()
 
 

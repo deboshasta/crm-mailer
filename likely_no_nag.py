@@ -8,6 +8,7 @@ import sys, json, html, datetime
 from db import connect
 import mailer
 import pie
+import msg
 import tz
 
 SEND = "--send" in sys.argv
@@ -93,6 +94,14 @@ def main():
              "sub": "in Ball in Their Court - show %s" % days_txt,
              "url": "%s/?deal=%s" % (CRM_BASE, did)} for (did, who, days_txt) in standing]
     pie.publish(c, "likelyno", _pie)
+    # ⚠⚠ FROM _pie (built from `standing`), NOT from `due`: `due` carries the once-a-day guard,
+    #    so publishing from it would mean no message on the runs the guard has already silenced.
+    #    The comment above explains why the pie feed is built the same way.
+    if SEND:
+        for _i in _pie:
+            msg.put(c, "likelyno", "Ball in Their Court: %s" % _i["title"],
+                    _i.get("sub"), None, singleton="likelyno:%s" % _i["deal_id"],
+                    deal_id=_i["deal_id"], url=_i.get("url"))
     _keep = pie.unseen(c, "likelyno", [pie.item_id("likelyno", d[0]) for d in due])
     due = [t for t in due if pie.item_id("likelyno", t[0]) in _keep]
     if SEND and _pie:

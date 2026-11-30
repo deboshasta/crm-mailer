@@ -6,6 +6,7 @@ hours (8am-8pm); sends for each such deal on every run. Dry-run by default; pass
 import sys, json, html, datetime
 from db import connect
 import mailer
+import msg
 import tz
 
 SEND = "--send" in sys.argv
@@ -49,7 +50,13 @@ def main():
         subj=f"Proposal not sent yet - {who}"
         print(f"  -> {subj[:80]}")
         if SEND:
-            mailer.send_email(to, subj, body_html(who, f"{CRM_BASE}/?deal={did}"))
+            _body = body_html(who, f"{CRM_BASE}/?deal={did}")
+            # ⚠ Singleton PER DEAL: this one re-nags every 4 hours, so without a key one deal
+            #   would put six messages a day on the strip.
+            msg.deliver(c, "proposal", subj, lambda: mailer.send_email(to, subj, _body),
+                        summary="marked sent in the CRM, but nothing has actually gone out",
+                        body_html=_body, singleton="proposal:%s" % did, deal_id=did,
+                        url=f"{CRM_BASE}/?deal={did}", severity="warn", label=subj)
             st[GUARD_KEY]={"ts": now.isoformat()}
             cur.execute("update deals set cue_state=%s where id=%s",(json.dumps(st), did))
     c.close()

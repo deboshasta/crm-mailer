@@ -10,6 +10,7 @@ import sys, json, html, datetime
 from db import connect
 import send_due, mailer
 import pie
+import msg
 
 TODAY = datetime.date.today()
 CRM_BASE = "https://crm.thesimonshow.com"
@@ -118,11 +119,27 @@ def main():
              'filled in (it then sends on its own) or cancelled from the deal.</p></div>')
     body = "".join(b)
 
+    # ⚠ pie.unseen() above only suppresses an item he has ALREADY ACKED on the phone, so this
+    #   digest still emails most days. It becomes a CRM message instead - one singleton, replaced
+    #   each day, rather than one more email every morning.
+    _subj = f"{len(rows)} email(s) paused - missing info"
     if "--send" in sys.argv:
-        r = mailer.send_email("simon@thesimonshow.com", f"{len(rows)} email(s) paused - missing info", body)
-        print("emailed nag ->", r["routed_to"])
+        _got = {}
+
+        def _email():
+            _got["r"] = mailer.send_email("simon@thesimonshow.com", _subj, body)
+
+        _mid, _sent = msg.deliver(
+            c, "blocked", _subj, _email,
+            summary="waiting on a missing field before they can send",
+            body_html=body, singleton="blocked",
+            url=CRM_BASE,
+            severity="warn", label="the blocked-email digest")
+        if _sent and _got.get("r"):
+            print("emailed nag ->", _got["r"]["routed_to"])
     else:
-        print("(dry-run; pass --send to email)")
+        print("(dry-run; pass --send)")
+        print("  would publish: %s" % _subj)
     c.close()
 
 if __name__ == "__main__":
