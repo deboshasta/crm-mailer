@@ -192,18 +192,20 @@ def perf_first_name(p):
 
 # (key, anchor, offset_days, mode, stages)
 CUE = [
-    # show-21 is now only the FLOOR: _cr_send_date brings this forward to TODAY while the show is
-    # still ahead, so the ask is queued as soon as customizations are required (Simon 2026-10-24).
-    ("customization_request","show",-21,"flag",("closed_won",)),
-    # Client-side chases for anything still outstanding (Simon 2026-10-24: "i want them chased.
-    # ask again 14 days out, then 10 days out. only ask for items that are required but have not
-    # been sent"). Both reuse customization_request's conditional blocks, so each email carries
-    # ONLY the items still missing; _flag_suppressed drops them when nothing is outstanding.
-    # A gentler nudge at show-60, owed only to a gig booked far enough out that the ask promised
-    # one (see _flag_suppressed). ⚠️ Mirrored in app.js's CUE table.
-    ("customization_remind_60","show",-60,"flag",("closed_won",)),
-    ("customization_chase_1","show",-14,"flag",("closed_won",)),
-    ("customization_chase_2","show",-10,"flag",("closed_won",)),
+    # ⚠⚠ RETIRED 2026-11-30: customization_request / _remind_60 / _chase_1 / _chase_2 are
+    #    GONE from this table, replaced by the eight `cust_pics_*` / `cust_triv_*` keys below.
+    #    Round one asked for pictures AND trivia in ONE email, which is exactly what Simon asked to
+    #    stop ("i want to separate the trivia requests and photo requests into different threads,
+    #    so they are each a todo in the persons inbox"), so the two do not map one-to-one and the
+    #    old keys could not simply be renamed.
+    #    ⚠ Their TEMPLATE ROWS still exist, set active=false, because `sent_emails` holds 36 real
+    #      bodies rendered from them and a deal's Email cue is the record of what that client was
+    #      sent. Nothing renders them: loadTemplates() filters on active, and an unknown condition
+    #      name resolves FALSY in _conditional_blocks, so a dropped block cannot leak tag text.
+    #    ⚠ An already-queued approval on one of these keys survives the retirement - approve-email
+    #      finds the entry by token and sends its STORED body, with no reference to this table - so
+    #      the 2026-11-30 migration cancelled the 11 live ones by hand rather than leaving Simon a
+    #      queue of approvals that duplicate the new chases. See CLAUDE.md.
     ("pre_show_2week","show",-14,"auto",("closed_won",)),
     ("pre_show_reminder","show",-3,"auto",("closed_won",)),
     ("stage_intro","show",-4,"flag",("closed_won",)),
@@ -312,13 +314,9 @@ def _client_replied(key, d, st):
     marks = [m for m in marks if m]
     return (rep > max(marks)) if marks else True
 
-# The customization ask and its two chases. One set, so the suppression rule cannot drift from
-# the CUE table. Mirrored by CUST_ASK_KEYS in app.js.
-CUST_ASK_KEYS = ("customization_request", "customization_remind_60",
-                 "customization_chase_1", "customization_chase_2")
-# How far out a show has to be for the ask to carry the "I'll nudge you nearer the date" wording,
-# and therefore for that nudge to be owed at all. Mirrored by CUST_FAR_DAYS in app.js.
-CUST_FAR_DAYS = 60
+# ⚠ CUST_ASK_KEYS and CUST_FAR_DAYS lived here and went with the four round-one cues on
+#   2026-11-30. CUST_NUDGE_DAYS below is the round-two equivalent of CUST_FAR_DAYS, at 30 rather
+#   than 60 days, and is the only one of the two that any live template reads.
 # The 30-day nudge and the deadline printed in the ask once a show is inside that window
 # (Simon 2026-11-29). {{RemindDate}} is show - CUST_NUDGE_DAYS, {{Deadline}} is show -
 # CUST_DEADLINE_DAYS. Mirrored by the same names in app.js; change BOTH.
@@ -368,9 +366,27 @@ def _cust2_needed(thread, d):
     return ((float(d.get("photo_goh_limit") or 0) > 0 or float(d.get("photo_guest_limit") or 0) > 0)
             and not d.get("photos_received_at"))
 
+def _cust2_last_sent(st, thread):
+    """The most recent date anything actually went out on this thread, the ask included.
+
+    ⚠ Reads CUST_THREADS rather than a second list of the four step names, so a step added to
+      the ladder is covered by being in that map.
+    """
+    seen = []
+    for k, t in CUST_THREADS.items():
+        if t != thread:
+            continue
+        e = st.get(k)
+        if isinstance(e, dict) and e.get("sent"):
+            seen.append(_d(e.get("sent")))
+    seen = [x for x in seen if x]
+    return max(seen) if seen else None
+
+
 def _cust2_suppressed(key, d, st, today=None):
-    """Should this key not go out at all? Same shape as _flag_suppressed's CUST_ASK_KEYS branch,
-    but PER THREAD - pictures and trivia are independent ladders now.
+    """Should this key not go out at all? PER THREAD - pictures and trivia are independent
+    ladders. It grew out of the round-one branch in _flag_suppressed, which was retired with those
+    four cues on 2026-11-30, so this is now the only gate of its kind.
 
     `today` is a parameter so the DAY-BEFORE WARNING can ask "would this be suppressed tomorrow?"
     ⚠⚠ THAT IS WHY IT IS ONE FUNCTION AND NOT TWO. The warning names the emails that will send;
@@ -399,7 +415,28 @@ def _cust2_suppressed(key, d, st, today=None):
     if not (isinstance(asked, dict) and asked.get("sent")):
         return True        # never chase an ask the client never actually received
     _sent = _d(asked.get("sent"))
-    if _sent and (today - _sent).days < CUST2_MIN_GAP:
+    # ⚠⚠ THE DEADLINE FLOOR. All three follow-ups quote {{Deadline}} = show -
+    #    CUST_DEADLINE_DAYS in the PRESENT tense ("the deadline for me to get them to the printer
+    #    IS ..."), so once that day has gone the email states something untrue and has nothing left
+    #    to chase toward. NOT a migration guard: a deal that becomes closed_won inside the window,
+    #    or whose last call was held back by the gap rule just below, lands here in ordinary
+    #    operation. *Found 2026-11-30 on Lillian Crecco - show in 3 days, pictures outstanding, so
+    #    her last call would have quoted a printer deadline two days in the past.*
+    #    ⚠ The ASK is deliberately NOT floored: being asked late beats never being asked, and
+    #      Simon can still use whatever arrives.
+    #    ⚠ This HANDS OVER rather than going silent. CUST_DEADLINE_DAYS is the same 5 days as
+    #      vip_missing.py's CALL_MAX_DAYS, so the ladder stops talking to the client exactly as the
+    #      board starts telling Simon to CALL THEM, with the number. Change one, re-read the other.
+    if show - datetime.timedelta(days=CUST_DEADLINE_DAYS) < today:
+        return True
+    # ⚠⚠ NEVER TWO SENDS ON ONE THREAD INSIDE CUST2_MIN_GAP DAYS. This SUBSUMES the old
+    #    "not within 3 days of the ask" rule - the ask is simply the first send on the thread - and
+    #    closes a hole that version had: a step whose own date is ALREADY PAST fires late, and the
+    #    next step can be due a day or two behind it. *A deal that becomes closed_won at show-16
+    #    gets its show-30 nudge on the first sweep and its show-14 chase two days later.* In
+    #    ordinary operation the steps are 16 and 7 days apart, so this only ever bites a late one.
+    _last = _cust2_last_sent(st, thread)
+    if _last and (today - _last).days < CUST2_MIN_GAP:
         return True        # see CUST2_MIN_GAP
     nxt = CUST2_NEXT_OFF.get(step)
     if nxt is not None and show - datetime.timedelta(days=nxt) <= today:
@@ -441,55 +478,6 @@ def _flag_suppressed(key, d):
         return is_family if key == "rebook" else (not is_family)
     if key == "stage_intro":
         return not d.get("send_stage_intro")
-    if key in CUST_ASK_KEYS:
-        trivia_needed = (d.get("require_trivia") is not False) and not d.get("trivia_received_at")
-        photos_needed = ((float(d.get("photo_goh_limit") or 0) > 0 or float(d.get("photo_guest_limit") or 0) > 0)
-                         and not d.get("photos_received_at"))
-        if not (trivia_needed or photos_needed):
-            return True
-        # A show that has already HAPPENED is never chased, and never re-asked. The ask carries
-        # this guard inside _cr_send_date; the chases are plain show-14 / show-10 anchors, so for a
-        # past show BOTH dates are in the past and both came due on the very first sweep.
-        # Measured 2026-10-24, the day this shipped: 20 chases queued, 18 of them for shows already
-        # gone, the oldest three months back. Flag mode held every one in the approval queue so no
-        # client was written to - but that is the safety net working, not the guard.
-        show = _d(d.get("show_date"))
-        if not show or show < TODAY:
-            return True
-        if key != "customization_request":
-            # Inside 10 days BOTH chase dates have passed, so both would queue on the same sweep and
-            # Simon would be approving two near-identical notes to one client on one day. Once the
-            # last call is due, it is the only one that goes.
-            if key == "customization_chase_1" and show - datetime.timedelta(days=10) <= TODAY:
-                return True
-            # A CHASE only makes sense once the original ask actually went out. If it is still
-            # sitting in the approval queue, chasing would hand Simon two near-identical emails to
-            # approve; if he cancelled it, he decided not to ask this client at all. Either way the
-            # thing to send is the ask, not a follow-up to an email the client never received.
-            st = d.get("cue_state") or {}
-            if isinstance(st, str):
-                try:
-                    st = json.loads(st or "{}")
-                except ValueError:
-                    st = {}
-            asked = st.get("customization_request")
-            if not (isinstance(asked, dict) and asked.get("sent")):
-                return True
-            if key == "customization_remind_60":
-                # ⚠⚠ ONLY WHEN THE ASK ACTUALLY PROMISED THIS NUDGE, i.e. when it went out more
-                # than CUST_FAR_DAYS before the show and so rendered the far-out block. Without
-                # this a gig booked INSIDE the window is the broken case, not the edge one: its
-                # show-60 anchor is ALREADY IN THE PAST, so the reminder would come due on the
-                # very first sweep, land in the queue beside the ask, and chase a client twice on
-                # day one for something they were told nothing about.
-                _sent = _d(asked.get("sent"))
-                if not _sent or (show - _sent).days <= CUST_FAR_DAYS:
-                    return True
-                # Once the show-14 chase is due there is no room for a gentler nudge as well -
-                # the same reasoning that makes chase_1 stand down for chase_2.
-                if show - datetime.timedelta(days=14) <= TODAY:
-                    return True
-        return False
     return False
 
 # ---- Missing-field guard ---------------------------------------------------
@@ -1051,9 +1039,12 @@ def merge_values(deal, contact):
     # ⚠ A CONDITIONAL BLOCK, not a second template and not a second cue key. A gig booked inside
     # the window simply does not render it, so the ask can never promise a reminder that is already
     # due - the requirement falls out of the design instead of needing its own guard. Mirrored by
-    # `_cond_far60` in app.js's mergeValues.
+    # `_cond_far60` went with customization_remind_60 on 2026-11-30. An unknown condition name
+    # resolves falsy in _conditional_blocks, so the retired template's {{#far60}} block would be
+    # DROPPED rather than leaked as tag text - but that template is inactive, so nothing renders it.
+    # ⚠ `_show_far` STAYS: _cond_far30 and _cond_near30 below both read it. Removing it with the
+    #    far60 line was a NameError that no parse check can see and the first dry run caught.
     _show_far = _d(deal.get("show_date"))
-    V["_cond_far60"] = bool(_show_far and (_show_far - TODAY).days > CUST_FAR_DAYS)
     # photo-request scenario: the customization email picks its body by which photos are requested.
     def _numlim(x):
         try: return float(x)
@@ -1273,6 +1264,25 @@ CUST_THREADS = {"cust_pics_ask": "pics", "cust_pics_nudge30": "pics",
 #   is a spam signal, and Zoho signs for thesimonshow.com.
 MSGID_HOST = "thesimonshow.com"
 
+def _thread_of(key):
+    """Which conversation this key belongs to, for THREADING and the quoted ask.
+
+    ⚠⚠ WIDER THAN CUST_THREADS, AND ONLY HERE. The drawer's "Remind them" button queues a
+       MANUAL `_custremind_<thread>_<ts>` entry, and that email belongs in the same inbox item as
+       the ladder's own notes on that thread. CUST_THREADS itself stays strict: _cust2_suppressed
+       would read a timestamp as a step name, and the day-before warning must list only the
+       scheduled steps.
+    MIRRORED by threadOf() in vercel-send/api/_custthread.js.
+    """
+    th = CUST_THREADS.get(key)
+    if th:
+        return th
+    for t in ("pics", "triv"):
+        if str(key).startswith("_custremind_%s_" % t):
+            return t
+    return None
+
+
 def _thread_anchor(st, thread):
     t = st.get("_thread")
     return (t or {}).get(thread) if isinstance(t, dict) else None
@@ -1284,7 +1294,7 @@ def _thread_headers(deal_id, st, key):
     AFTER a send that actually went - storing it first would anchor the thread on an email that
     never left.
     """
-    th = CUST_THREADS.get(key)
+    th = _thread_of(key)
     if not th:
         return {}, None
     mine = "<cust-%s-%s-%s@%s>" % (th, str(deal_id)[:8], secrets.token_hex(8), MSGID_HOST)
@@ -1309,7 +1319,7 @@ def _quote_ask(st, key):
     ⚠ PICTURES ONLY. His answer named the picture follow-ups; he has not been asked about the
       trivia thread, so it carries nothing rather than something he never approved.
     """
-    th = CUST_THREADS.get(key)
+    th = _thread_of(key)
     if th != "pics" or key.endswith("_ask"):
         return ""
     ask = st.get("cust_pics_ask")
@@ -1379,10 +1389,10 @@ def _cue_send_date(d, key, base, off):
     sd = base + datetime.timedelta(days=off)
     if key in ("guest_excited", "guest_excited_2"):
         return _ge_send_date(d, key)          # the forward-to-guests split; may be None
-    if key == "customization_request":
-        return _cr_send_date(d, sd)
     if key in ("cust_pics_ask", "cust_triv_ask"):
-        return _cr_send_date(d, sd)   # the SAME rule: queued the moment it is required
+        # Queued the moment it is required. This WAS customization_request's rule and is now the
+        # two round-two asks' only caller; _cr_send_date keeps its name and its history.
+        return _cr_send_date(d, sd)
     return sd
 
 
@@ -1812,8 +1822,6 @@ def main():
         d["cue_state"]=st   # make in-memory cue_state the single source of truth across the passes below
         contact = CB.get(d.get("primary_contact_id")) or {}
         for (key,anchor,off,mode,stages) in CUE:
-            # customization/trivia chase stops once the trivia has been received
-            if key=="customization_request" and d.get("trivia_received_at"): continue
             # The eight round-two keys: one gate, ahead of BOTH branches, because every one of
             # them is conditional on its own thread's item still being outstanding. A key outside
             # CUST_THREADS returns False immediately, so this costs a dict lookup for the rest.
@@ -2022,7 +2030,7 @@ def main():
             else:
                 print("     (already dispatched - skipping)")
             if _anchor and _sent_r is not None:
-                _store_thread_anchor(cur, d["id"], st, CUST_THREADS.get(key), _anchor)
+                _store_thread_anchor(cur, d["id"], st, _thread_of(key), _anchor)
             ne={**(st.get(key) or {}), "sent":TODAY.isoformat(), "sent_at":_now_iso()}; ne.pop("blocked",None)
             _archive_sent(cur, d["id"], key, to, subj, body, ne["sent_at"]); st[key]=_strip_heavy(ne)
             _save_cue(cur, d["id"], st, key)
@@ -2278,7 +2286,7 @@ def main():
                 _sent_r = mailer.send_email(to, subj, body, owner=no_safe, attachments=atts,
                                             cc=_cc2, headers=_th)
                 if _anchor and _sent_r is not None:
-                    _store_thread_anchor(cur, d["id"], st, CUST_THREADS.get(key), _anchor)
+                    _store_thread_anchor(cur, d["id"], st, _thread_of(key), _anchor)
             else:
                 print("     (already dispatched by the instant channel - skipping)")
             ne={**_ent, "sent":TODAY.isoformat(), "sent_at":_now_iso()}; ne.pop("send_now",None); ne.pop("claimed",None)
@@ -2332,7 +2340,7 @@ def main():
             else:
                 print("     (already dispatched - skipping)")
             if _anchor and _sent_r is not None:
-                _store_thread_anchor(cur, d["id"], st, CUST_THREADS.get(key), _anchor)
+                _store_thread_anchor(cur, d["id"], st, _thread_of(key), _anchor)
             ne={**(st.get(key) or {}), "sent":TODAY.isoformat(), "sent_at":_now_iso()}; ne.pop("blocked",None); ne.pop("send_now",None)
             _archive_sent(cur, d["id"], key, to, subj, body, ne["sent_at"]); st[key]=_strip_heavy(ne)
             _save_cue(cur, d["id"], st, key)
