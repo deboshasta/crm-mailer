@@ -16,14 +16,16 @@ customize_token) — folded there rather than its own function because Vercel Ho
 
 Reminder days before the show: 6 weeks (42d), 4 weeks (28d), 10 days, 7 days, then EVERY day from 6
 days out down to and including show day (0). Nothing after the show. An item drops off the moment it
-is marked done. On the final week (0-7 days) an extra URGENT text also goes to Simon's phone
-(7324926071@vtext.com) — a phone can't render buttons, so its SUBJECT carries the alert.
+is marked done. Inside CALL_MAX_DAYS (5) there is no email at all, just one RAISED Pie Control
+bubble carrying the phone number, so the last few days say "call them" rather than mailing again.
+⚠ This used to send an extra URGENT text to 7324926071@vtext.com. That gateway was retired on
+  2026-10-25 and nothing here has sent to it since; only these notes still described it.
 
 "Requested" reuses send_due.py's customization_request predicate (require_trivia is not False; a photo
 limit > 0). If that predicate changes there, change it here too.
 
 Runs ONCE a day from vip-missing.yml. Dry-run by default; --send emails+texts. Owner=True on every
-send (no safe-mode reroute). The email to Simon is auto-tagged centrally; the vtext line is not.
+send (no safe-mode reroute). The email to Simon is auto-tagged centrally.
 """
 import sys, html, datetime
 import tz

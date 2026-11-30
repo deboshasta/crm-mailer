@@ -74,18 +74,36 @@ def _commit(conn):
 
 
 def put(db, kind, title, summary=None, body_html=None, singleton=None,
-        deal_id=None, url=None, severity="info"):
+        deal_id=None, url=None, severity="info", refresh=True):
     """Create or replace a CRM message. Returns its id, or None if anything went wrong.
 
     singleton: pass a stable key to make this kind hold only ONE message - the new one replaces
                the old and arrives UNREAD. That is the morning-briefing behaviour Simon asked for.
                Leave it None and messages accumulate.
 
+    refresh:   whether re-publishing the same singleton should REPLACE the row (the default, and
+               what a daily briefing wants) or leave an existing one completely alone.
+
+    ⚠⚠ refresh=False IS FOR A STANDING CONDITION THAT NAGS EVERY DAY. crm_message_put clears
+       read_at on a replace, so a daily publish of the same singleton makes the line go bold again
+       every morning. Simon ruled that out for GCal!: "One item until confirmed ... It does not
+       come back unread each morning, and you cannot accidentally dismiss it away for good." With
+       refresh=False the first publish creates it and every later one is a no-op, so a message he
+       has read stays read and one he has dismissed stays dismissed.
+    ⚠ It returns the EXISTING id in that case, not None, because the caller's gate is
+      `if mid and suppresses_email(...)` - answering None would make it email instead.
+
     ⚠ body_html may be None, and then the one-line row IS the whole message: the strip renders it
       with no click target. A nag like "proposal not sent yet" needs no document.
     """
     cur, conn = _cur(db)
     try:
+        if singleton and not refresh:
+            cur.execute("select id from public.crm_messages where singleton_key = %s", (singleton,))
+            _row = cur.fetchone()
+            if _row and _row[0]:
+                print("msg: %s already standing (singleton %s) - left as it is" % (kind, singleton))
+                return _row[0]
         cur.execute(
             "select public.crm_message_put(%s,%s,%s,%s,%s,%s,%s,%s)",
             (kind, title, summary, body_html, singleton, deal_id, url, severity))
@@ -128,7 +146,7 @@ def suppresses_email(db, kind):
 
 
 def deliver(db, kind, title, send, summary=None, body_html=None, singleton=None,
-            deal_id=None, url=None, severity="info", label=None):
+            deal_id=None, url=None, severity="info", label=None, refresh=True):
     """put() + the gate + the email, in the one shape every caller wants.
 
     `send` is a zero-argument callable that actually sends the email. It is called unless the
@@ -140,7 +158,7 @@ def deliver(db, kind, title, send, summary=None, body_html=None, singleton=None,
       to state. Using this helper is how a caller gets it right without restating it.
     """
     mid = put(db, kind, title, summary=summary, body_html=body_html, singleton=singleton,
-              deal_id=deal_id, url=url, severity=severity)
+              deal_id=deal_id, url=url, severity=severity, refresh=refresh)
     name = label or kind
     if mid and suppresses_email(db, kind):
         print("msg: %s is a CRM message now - not emailing it" % name)
@@ -157,3 +175,42 @@ def deliver(db, kind, title, send, summary=None, body_html=None, singleton=None,
         print("msg: %s email failed:" % name, e)
         return mid, False
     return mid, True
+
+
+def reconcile(db, kind, keep):
+    """Drop every SINGLETON message of this kind whose key is not in `keep`. Returns how many went.
+
+    This is pie.publish()'s reconcile half, for the message area: it is what makes a standing
+    condition disappear by itself once it stops being true. GCal! uses it, so the line for a
+    booking vanishes the moment Simon confirms the calendar entry rather than waiting to be
+    dismissed by hand.
+
+    ⚠⚠ AN EMPTY `keep` DELETES EVERY SINGLETON OF THE KIND, and that is correct, not a bug:
+       it means nothing qualifies any more. It is also the normal state most days - today there
+       are no bookings missing a calendar entry at all.
+    ⚠⚠ IT ONLY EVER TOUCHES ROWS WITH A SINGLETON KEY. An event-shaped message of the same
+       kind (no key, one per occurrence, dismissed by hand) must never be swept away by a
+       reconcile it has nothing to do with.
+    ⚠ Fails open like everything else here: on any error it reports 0 and deletes nothing, so
+      the worst case is a stale line Simon can dismiss, never a lost one.
+    """
+    cur, conn = _cur(db)
+    try:
+        cur.execute(
+            "delete from public.crm_messages "
+            " where kind = %s and singleton_key is not null "
+            "   and not (singleton_key = any(%s))",
+            (kind, list(keep or [])))
+        n = cur.rowcount or 0
+        _commit(conn)
+        if n:
+            print("msg: reconciled %s - %d stale message(s) dropped" % (kind, n))
+        return n
+    except Exception as e:
+        print("msg: reconcile of %s failed (leaving them):" % kind, e)
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+        return 0

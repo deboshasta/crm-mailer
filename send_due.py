@@ -10,6 +10,8 @@ import mailer
 import tz
 import attachments
 import heartbeat
+import msg
+import pie
 
 SEND = "--send" in sys.argv
 TODAY = tz.today()          # Eastern "today" so cloud (UTC) runs match Simon's local day
@@ -763,6 +765,43 @@ def _gcal_email_html(d, V, token, reminder):
              % (_line(crm_link), car_block, _line("&nbsp;"), info_divs))
     b.append('</div>')
     return "".join(b)
+
+
+def _phone_ping(cur, item_id, title, sub, deal_id=None, raise_it=False):
+    """Put one EVENT on the phone: a Pie Control bubble plus an audible Join push.
+
+    Used by the notifications whose email has stopped, so the phone is now the only out-of-house
+    channel they have.
+
+    ⚠⚠ public.pie_alert IS THE EVENT SHAPE, NOT pie.publish. publish() RECONCILES a whole kind,
+       which is right for a standing condition and wrong here: it would delete every other gig
+       check-in each time one fired. pie_alert is `on conflict (item_id) do nothing`, so a re-run
+       is a no-op and an item Simon has already cleared is never resurrected.
+    ⚠⚠ THE JOIN PUSH IS WHAT MAKES A SOUND. pie_alert rings through public.pie_ring(), which
+       is SILENT by Simon's own 2026-10-25 requirement - fine while these also emailed, not fine
+       now that the email has stopped. join.push is the audible half and the one proven channel to
+       this handset.
+    ⚠⚠ pie_alert REWRITES WHAT YOU PASS IT, and this cost two rounds to find: the row lands with
+       item_id = 'alert_' || the id you gave, and kind forced to 'alert' regardless. So these
+       bubbles are kind 'alert' on the phone, alongside new leads, the vip call reminder and
+       materials received - NOT kind 'gig' or 'cust2warn'. That is correct rather than a
+       compromise: 'alert' is in pie_feed()'s event-kind list, so the phone gives it the
+       fire-once-and-he-trashes-it behaviour an event wants. But do not go looking for a 'gig'
+       row in pie_items; there is not one.
+    ⚠ Both halves are swallowed. A phone that cannot be reached must never cost the CRM message
+      or the cue stamp that goes with it.
+    """
+    try:
+        cur.execute("select public.pie_alert(%s,%s,%s,%s,%s,%s)",
+                    (item_id, title, sub, deal_id,
+                     ("%s/?deal=%s" % (CRM_BASE, deal_id)) if deal_id else None, bool(raise_it)))
+    except Exception as e:
+        print("     phone bubble failed (carrying on):", e)
+    try:
+        import join
+        join.push(title, sub, cur)
+    except Exception as e:
+        print("     phone push failed (carrying on):", e)
 
 def selfcheckin_html(d, V, label):
     rows=[("When", html.escape((V["ShowDate"] or "-") + (f' at {V["ShowTime"]}' if V["ShowTime"] else ""))),
@@ -2396,11 +2435,28 @@ def main():
         print(f"  -> [warn] {who}  |  {_lines}")
         if SEND:
             V = merge_values(d, contact)
-            _r = mailer.send_email(
-                mailer.OWNER_ADDR,   # send_due has no OWNER_ADDR of its own
-                "Going out tomorrow for %s - %s" % (who, V.get("ShowDate") or ""),
-                _cust2_warning_html(who, V.get("ShowDate") or "", rows, token),
-                owner=True)
+            _wsubj = "Going out tomorrow for %s - %s" % (who, V.get("ShowDate") or "")
+            _wbody = _cust2_warning_html(who, V.get("ShowDate") or "", rows, token)
+            # Simon 2026-11-30: "do crm style, and send the message to my phone". msg.deliver is
+            # the documented shape - it publishes, and emails ONLY if the publish failed, so the
+            # warning can never reach nothing at all.
+            # ⚠⚠ ITS BUTTONS STILL WORK IN A MESSAGE. "Already have the pictures" is a plain
+            #    <a href> carrying the token, and the message body renders in a sandbox that
+            #    allows popups - it is SCRIPTS that are blocked. A button that needed JavaScript
+            #    would have been the reason to keep this on email.
+            _r, _wmailed = msg.deliver(
+                cur, "cust2warn", _wsubj,
+                lambda: mailer.send_email(mailer.OWNER_ADDR, _wsubj, _wbody, owner=True),
+                summary="%d thread(s) go out in the morning unless you stop them" % len(rows),
+                body_html=_wbody, deal_id=d["id"],
+                url="%s/?deal=%s" % (CRM_BASE, d["id"]), severity="warn",
+                label="the day-before warning for %s" % who)
+            if _r or _wmailed:
+                _phone_ping(cur, "cust2warn_%s_%s" % (d["id"], TOMORROW.isoformat()),
+                            "Going out tomorrow: %s" % who,
+                            "%d thread(s) - stop them from the CRM" % len(rows),
+                            d["id"], raise_it=True)
+            _r = _r or (_wmailed or None)
             # ⚠ STAMPED ONLY AFTER A SEND THAT WENT. _safe_send swallows a failure and returns
             #   None, so stamping first would mark the morning warned and he would never hear about
             #   emails that are about to reach his client.
@@ -2410,6 +2466,7 @@ def main():
     if SEND and warn_due: print("day-before warnings sent.")
 
     gcal_due = []
+    gcal_open = []
     for d in deals:
         if d.get("stage") != "closed_won": continue
         if d.get("gcal_url"): continue                       # done - Simon saved the event URL
@@ -2420,10 +2477,16 @@ def main():
         st = d.get("cue_state") or {}
         if isinstance(st,str): st=json.loads(st or "{}")
         g = st.get("_gcal") or {}
+        # ⚠⚠ EVERY BOOKING STILL MISSING AN ENTRY, NAGGED TODAY OR NOT. gcal_due below is only
+        #    TODAY'S sends (it is gated once per day), so reconciling the message and the bubble
+        #    against it would delete yesterday's line every morning and write a fresh unread one -
+        #    exactly the "comes back unread each day" behaviour Simon ruled out.
+        gcal_open.append(d)
         if g.get("last") == TODAY.isoformat(): continue      # once per day
         token = g.get("token") or secrets.token_urlsafe(18)
         gcal_due.append((d, token, not g.get("first_sent"), st))
-    print(f"{TODAY}  -  {len(gcal_due)} GCal! reminder(s) due")
+    print(f"{TODAY}  -  {len(gcal_due)} GCal! reminder(s) due, "
+          f"{len(gcal_open)} booking(s) still missing an entry")
     for (d, token, first, st) in gcal_due:
         contact = CB.get(d.get("primary_contact_id")) or {}
         V = merge_values(d, contact)
@@ -2432,12 +2495,49 @@ def main():
         subj = ("‼️📅 GCal! - %s - %s" % (who, when)) if first else ("‼️📅 Reminder: add to calendar - %s - %s" % (who, when))
         print("  -> [gcal] %s" % subj[:70])
         if SEND:
-            mailer.send_email("simon@thesimonshow.com", subj, _gcal_email_html(d, V, token, reminder=not first), owner=True)
+            _gbody = _gcal_email_html(d, V, token, reminder=not first)
+            mailer.send_email("simon@thesimonshow.com", subj, _gbody, owner=True)
+            # Simon 2026-11-30: "crm, email, and bubble", body "whole email. deal link on top".
+            # ⚠⚠ THE LINK ON TOP IS NOT DECORATION: the email's own blue button copies the event
+            #    details with JavaScript, and a message body renders in a sandbox with no scripts,
+            #    so inside a message that button does nothing. The link goes to ?gcal=1, which
+            #    opens the same preview in the CRM where the button DOES work.
+            # ⚠⚠ refresh=False IS THE "one item until confirmed" HALF. crm_message_put clears
+            #    read_at on a replace, so publishing daily would make the line bold again every
+            #    morning. First publish creates it, every later one is a no-op, and the reconcile
+            #    below is what removes it once he confirms.
+            _gdl = "%s/?deal=%s&gcal=1" % (CRM_BASE, d["id"])
+            _ghdr = ('<p style="margin:0 0 14px;font-family:Verdana,Arial,sans-serif;font-size:14px">'
+                     '<a href="%s" style="font-weight:bold;color:#1155cc">Open this deal in the CRM</a>'
+                     ' - the blue button there copies the event details and opens Google Calendar.'
+                     '</p>' % html.escape(_gdl))
+            msg.put(cur, "gcal", "Not on your calendar yet: %s" % who,
+                    "%s - add it, or confirm you already have" % when,
+                    _ghdr + _gbody, singleton="gcal:%s" % d["id"], deal_id=d["id"],
+                    url=_gdl, severity="warn", refresh=False)
             g = {**(st.get("_gcal") or {}), "token": token, "last": TODAY.isoformat()}
             if first: g["first_sent"] = TODAY.isoformat()
             st["_gcal"] = g
             _save_cue(cur, d["id"], st, "_gcal")
     if SEND and gcal_due: print("gcal reminders sent.")
+    if SEND:
+        # The bubble half of "crm, email, and bubble", and the reconcile that makes both channels
+        # self-clearing: a booking missing a calendar entry is a STANDING condition, so the moment
+        # Simon confirms it the deal leaves gcal_open and its line and its bubble go with it, with
+        # nothing to dismiss by hand.
+        # ⚠ 'gcal' is deliberately NOT in pie_feed()'s event-kind list, so the phone treats it as
+        #   a standing condition and drops it when it leaves the feed. No app release was needed.
+        # ⚠ No doorbell here: GCal! keeps its email, which is already the loud channel.
+        _gitems = []
+        for _od in gcal_open:
+            _ov = merge_values(_od, CB.get(_od.get("primary_contact_id")) or {})
+            _gitems.append({"id": pie.item_id("gcal", _od["id"]),
+                            "title": "Not on your calendar: %s" % (_ov.get("ClientFullName") or "booking"),
+                            "sub": _ov.get("ShowDateShort") or str(_od.get("show_date") or ""),
+                            "deal_id": _od["id"],
+                            "url": "%s/?deal=%s&gcal=1" % (CRM_BASE, _od["id"])})
+        pie.publish(cur, "gcal", _gitems)
+        msg.reconcile(cur, "gcal", ["gcal:%s" % _od["id"] for _od in gcal_open])
 
     # ---- Magic Castle invite: ONE per deal (shared marker cue_state['magic_castle']). Closed-Won version
     #      fires at Closed Won (priority); deposit version the moment the deposit is marked paid. Whichever
@@ -2615,18 +2715,37 @@ def main():
             if e.get("sent") or e.get("cancelled"): continue
             who = V["ClientFullName"] or (d.get("deal_name") or "gig")
             subj=f"‼️📅 GCal! [GIG {label}] {who} - {V['ShowDateShort']}"
-            self_due.append((d,key,subj,selfcheckin_html(d,V,label)))
+            self_due.append((d,key,subj,selfcheckin_html(d,V,label),who,label,V))
     print(f"{TODAY}  -  {len(self_due)} self gig check-in(s) due")
-    for (d,key,subj,body) in self_due:
+    for (d,key,subj,body,who,label,V) in self_due:
         print(f"  -> [self] {subj[:70]}")
         if SEND:
-            mailer.send_email(self_to, subj, body)
-            cur.execute("select cue_state from deals where id=%s",(d["id"],))   # read-modify-write (avoid clobber)
-            cs=cur.fetchone()[0] or {}
-            if isinstance(cs,str): cs=json.loads(cs or "{}")
-            cs[key]={"sent":TODAY.isoformat(), "sent_at":_now_iso()}
-            _save_cue(cur, d["id"], cs, key)
-    if SEND and self_due: print("self check-ins sent + marked.")
+            # Simon 2026-11-30: "do crm style, and send the message to my phone". This was the
+            # highest-volume email to himself of the lot - 15 in the 30 days before the change,
+            # four per booking - and it is the one that most wants to be clearable.
+            # ⚠ msg.deliver, so a failed publish still emails rather than losing the brief.
+            _csum = ("%s%s" % (V.get("ShowDate") or "",
+                               " - " + (V.get("Venue") or "") if V.get("Venue") else ""))[:160]
+            _ctitle = "Gig %s: %s" % (label, who)
+            _cmid, _cmailed = msg.deliver(
+                cur, "gig", _ctitle, lambda: mailer.send_email(self_to, subj, body),
+                summary=_csum, body_html=body, deal_id=d["id"],
+                url="%s/?deal=%s" % (CRM_BASE, d["id"]),
+                severity="warn" if label in ("tomorrow", "TODAY") else "info",
+                label="the '%s' gig check-in for %s" % (label, who))
+            if _cmid or _cmailed:
+                # ⚠ RAISED only for tomorrow and the day itself. Raising all four would mean the
+                #   phone shouting a week ahead, which is the noise this is meant to remove.
+                _phone_ping(cur, "gig_%s_%s" % (d["id"], key), _ctitle, _csum, d["id"],
+                            raise_it=label in ("tomorrow", "TODAY"))
+                cur.execute("select cue_state from deals where id=%s",(d["id"],))   # read-modify-write (avoid clobber)
+                cs=cur.fetchone()[0] or {}
+                if isinstance(cs,str): cs=json.loads(cs or "{}")
+                cs[key]={"sent":TODAY.isoformat(), "sent_at":_now_iso()}
+                _save_cue(cur, d["id"], cs, key)
+            else:
+                print("    !! NOT stamping %s - it reached neither the CRM nor your inbox" % key)
+    if SEND and self_due: print("self check-ins published + marked.")
 
     # ---- trivia-received notifications: email Simon when a client submits the trivia form ----
     triv_to = "simon@thesimonshow.com"
@@ -2662,6 +2781,14 @@ def main():
             #    time, so re-bubbling on every retry is a no-op rather than a duplicate.
             _sent = mailer.send_email(triv_to, subj, body)
             _materials_bubble(cur, d["id"], "trivia", d.get("trivia_received_at"), who, when)
+            # Simon 2026-11-30 chose "All three" here: the email, the bubble and a CRM message.
+            # It is the one event a CLIENT triggers, so he wanted every channel on it.
+            # \u26a0 No singleton: a resubmission is a fresh arrival and deserves its own line, the
+            #   same reason _materials_bubble stamps its id with the receipt time.
+            # \u26a0 Published BEFORE the stamp and outside the `if _sent` gate, like the bubble, so a
+            #   dead SMTP is exactly when it still gets through.
+            msg.put(cur, "materials", "Trivia received: %s" % who, "for %s" % when, body,
+                    deal_id=d["id"], url="%s/?deal=%s" % (CRM_BASE, d["id"]))
             if _sent is not None:
                 cur.execute("update deals set trivia_notified_at=now() where id=%s", (d["id"],))
             else:
@@ -2704,6 +2831,14 @@ def main():
             #    time, so re-bubbling on every retry is a no-op rather than a duplicate.
             _sent = mailer.send_email(photo_to, subj, body)
             _materials_bubble(cur, d["id"], "photos", d.get("photos_received_at"), who, when)
+            # Simon 2026-11-30 chose "All three" here: the email, the bubble and a CRM message.
+            # It is the one event a CLIENT triggers, so he wanted every channel on it.
+            # \u26a0 No singleton: a resubmission is a fresh arrival and deserves its own line, the
+            #   same reason _materials_bubble stamps its id with the receipt time.
+            # \u26a0 Published BEFORE the stamp and outside the `if _sent` gate, like the bubble, so a
+            #   dead SMTP is exactly when it still gets through.
+            msg.put(cur, "materials", "Pictures received: %s" % who, "for %s" % when, body,
+                    deal_id=d["id"], url="%s/?deal=%s&photos=1" % (CRM_BASE, d["id"]))
             if _sent is not None:
                 cur.execute("update deals set photos_notified_at=now() where id=%s", (d["id"],))
             else:
