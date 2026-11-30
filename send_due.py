@@ -247,8 +247,29 @@ CUE = [
     ("closed_lost_reengage_y4","after_sent:closed_lost_reengage_y3",365,"flag",("closed_lost",)),
     ("refer_won_daybefore","show",-1,"auto",("refer_won",)),
     ("refer_won_after","show",2,"auto",("refer_won",)),
+    # ─── the round-two customization ladder, two independent threads ──────────────────
+    # Mode "send": auto, and NEVER held for approval (Simon 2026-11-29 - they send themselves
+    # and he gets a warning the day before with a button per email). _cust2_suppressed is the
+    # gate for all eight; _cue_send_date brings each ask forward to TODAY while the show is
+    # ahead, exactly as it does for customization_request. ⚠ Mirrored in app.js's CUE table.
+    # ⚠ -21 is only the FLOOR on the two asks, reached solely for a show already in the past -
+    #   and _cust2_suppressed refuses one of those outright.
+    ("cust_pics_ask","show",-21,"send",("closed_won",)),
+    ("cust_pics_nudge30","show",-30,"send",("closed_won",)),
+    ("cust_pics_chase14","show",-14,"send",("closed_won",)),
+    ("cust_pics_last7","show",-7,"send",("closed_won",)),
+    ("cust_triv_ask","show",-21,"send",("closed_won",)),
+    ("cust_triv_nudge30","show",-30,"send",("closed_won",)),
+    ("cust_triv_chase14","show",-14,"send",("closed_won",)),
+    ("cust_triv_last7","show",-7,"send",("closed_won",)),
 ]
-AUTO_MODES = ("auto",)   # 'window' mode retired -> folded into 'auto' (they always behaved identically)
+# ⚠ "send" is in AUTO_MODES so it takes the auto branch rather than the flag one, and ALSO in
+#   NO_QUEUE_MODES so APPROVAL_MODE does not hold it. Both lists, or it goes to the wrong place.
+AUTO_MODES = ("auto", "send")   # 'window' mode retired -> folded into 'auto' (they always behaved identically)
+# ⚠⚠ THE ONLY MODE THAT BYPASSES THE APPROVAL QUEUE. Read at the three APPROVAL_MODE tests in
+#    the loop. Adding a key here means its email reaches a client with nobody in between, so the
+#    day-before warning is what replaces the approval click - do not add one without it.
+NO_QUEUE_MODES = ("send",)
 
 # ---- Client replied -> pause the chase (brief gig-workflow R4, 2026-10-19) -------------------
 # The scheduled Claude task on Simon's PC stamps deals.last_client_reply_at when a client email
@@ -306,6 +327,93 @@ CUST_FAR_DAYS = 60
 #   rather than a soft ask. Moving it moves what every one of the eight emails promises.
 CUST_NUDGE_DAYS = 30
 CUST_DEADLINE_DAYS = 5
+
+
+# ─── THE ROUND-TWO CUSTOMIZATION LADDER: one gate for all eight keys ────────────────────
+# `cust_pics_{ask,nudge30,chase14,last7}` and their four `cust_triv_` twins. CUST_THREADS (above)
+# is the key -> thread map and is the single list; anything absent from it is untouched by all of
+# this.
+#
+# ⚠⚠ THESE ARE MODE "send": AUTO, AND NEVER HELD FOR APPROVAL. Simon's instruction is that they
+#    send themselves and he gets a warning the day before instead, with a button per email. So the
+#    three `APPROVAL_MODE` tests in the loop below each carry `and eff not in NO_QUEUE_MODES`.
+# ⚠ A missing merge field still PAUSES one, exactly as for any auto email, because the two guards
+#   that do that are written `(not APPROVAL_MODE or _nq)`. blocked_digest.py then nags Simon and the
+#   unblock pass sends it the moment he fills the field. Being no-queue is not a licence to send an
+#   email with a hole in it.
+#
+# MIRRORED in web/app.js (CUE table + _cust2Suppressed) for the drawer's ladder display.
+
+# ⚠ Never chase within this many days of the ask. A client asked yesterday has not had time, and
+#   on a deal booked INSIDE the last-call window the ask and the last call would otherwise land on
+#   consecutive mornings. Simon has not been asked about this number; it is the smallest value that
+#   stops that pair, and it is the one judgement in this gate that is mine rather than his.
+CUST2_MIN_GAP = 3
+
+# The step that takes over, so an earlier one stands down rather than firing alongside it.
+# ⚠ Only the SUPERSEDING offsets live here. Each step's OWN offset lives in the CUE table and
+#   nowhere else, so the warning pass reads it from there rather than from a second copy.
+CUST2_NEXT_OFF = {"nudge30": 14, "chase14": 7}
+
+def _cust2_needed(thread, d):
+    """Is this thread's item still outstanding on this deal?
+
+    ⚠ Keyed on `*_received_at` (did the material ARRIVE), never on `*_done_at` (has SIMON
+      prepared it). vip_missing.py keys on done_at because it is about his own to-do list; an ask
+      to the client is about whether they have sent anything. Confusing the two makes the ladder
+      either never start or never stop.
+    """
+    if thread == "triv":
+        return (d.get("require_trivia") is not False) and not d.get("trivia_received_at")
+    return ((float(d.get("photo_goh_limit") or 0) > 0 or float(d.get("photo_guest_limit") or 0) > 0)
+            and not d.get("photos_received_at"))
+
+def _cust2_suppressed(key, d, st, today=None):
+    """Should this key not go out at all? Same shape as _flag_suppressed's CUST_ASK_KEYS branch,
+    but PER THREAD - pictures and trivia are independent ladders now.
+
+    `today` is a parameter so the DAY-BEFORE WARNING can ask "would this be suppressed tomorrow?"
+    ⚠⚠ THAT IS WHY IT IS ONE FUNCTION AND NOT TWO. The warning names the emails that will send;
+       a second copy of these rules would eventually name one that does not, and the warning would
+       be telling Simon something false about his own client.
+    """
+    today = today or TODAY
+    thread = CUST_THREADS.get(key)
+    if not thread:
+        return False
+    step = key.rsplit("_", 1)[-1]                      # ask | nudge30 | chase14 | last7
+    if not _cust2_needed(thread, d):
+        return True
+    # ⚠⚠ A SHOW THAT HAS ALREADY HAPPENED IS NEVER ASKED OR CHASED. The three follow-ups are
+    #    plain show-30 / show-14 / show-7 anchors, so on a past show ALL THREE dates are behind us
+    #    and all three would come due on the very first sweep. *Measured 2026-10-24 on the round-one
+    #    chases, which shipped without this: 20 queued, 18 for shows already gone, the oldest three
+    #    months back. Flag mode held every one, which was the safety net working and not the guard -
+    #    and these are NO-QUEUE, so there is no net this time.*
+    show = _d(d.get("show_date"))
+    if not show or show < today:
+        return True
+    if step == "ask":
+        return False
+    asked = st.get("cust_%s_ask" % thread)
+    if not (isinstance(asked, dict) and asked.get("sent")):
+        return True        # never chase an ask the client never actually received
+    _sent = _d(asked.get("sent"))
+    if _sent and (today - _sent).days < CUST2_MIN_GAP:
+        return True        # see CUST2_MIN_GAP
+    nxt = CUST2_NEXT_OFF.get(step)
+    if nxt is not None and show - datetime.timedelta(days=nxt) <= today:
+        return True        # the next step is due; it is the only one that goes
+    if step == "nudge30":
+        # ⚠⚠ ONLY WHEN THE ASK ACTUALLY PROMISED THIS NUDGE - it says "I'll give you a nudge on
+        #    {{RemindDate}}" inside {{#far30}}, which renders only when the ask went out more than
+        #    CUST_NUDGE_DAYS before the show. Without this a gig booked INSIDE 30 days is the
+        #    BROKEN case rather than the edge one: its show-30 anchor is already in the past, so
+        #    the nudge comes due on the first sweep and chases a client for something they were
+        #    told nothing about. (The same trap customization_remind_60 documents at show-60.)
+        if not _sent or (show - _sent).days <= CUST_NUDGE_DAYS:
+            return True
+    return False
 
 
 def _flag_suppressed(key, d):
@@ -415,6 +523,45 @@ def missing_fields(t, e, V):
     if (e.get("subject") is not None) or (e.get("body") is not None):
         return []
     return sorted(f for f in _tpl_fields(t) if not V.get(f) and f not in OPTIONAL_FIELDS)
+
+# ─── THE DAY-BEFORE WARNING ──────────────────────────────────────────────
+# The one email in the round-two ladder that comes to SIMON. It is what replaces the approval
+# click: these eight send themselves, so the day before anything is due he gets one email per
+# client listing what is going out, each line with a button saying he already has it.
+#
+# ⚠⚠ IT IS CODE, NOT A NINTH TEMPLATE, and that is not a shortcut. Each line needs its own
+#    button carrying a token and a thread, which a `templates` row cannot express - and every
+#    owner alert in this system is built this way (_blocked_alert_html, _authorize_email_html,
+#    selfcheckin_html).
+# ⚠ Simon's wording, kept: "Click a button if you already have that one. It will not send, and
+#   nor will anything that would have followed it on that thread." So the button cancels the whole
+#   REST of that thread, not just the one email - see ?a=custhave in approve-email.js.
+CUST2_STEP_LABEL = {"nudge30": "the 30-day nudge", "chase14": "first chase", "last7": "last call"}
+CUST2_THREAD_LABEL = {"pics": "Pictures", "triv": "Trivia"}
+CUST2_HAVE_LABEL = {"pics": "Already have the pictures", "triv": "Already have the trivia"}
+
+def _cust2_warning_html(client, show_h, rows, token):
+    """rows: [(thread, step)] - one per email going out tomorrow, at most one per thread."""
+    b = ['<div style="font-family:Verdana,Arial,sans-serif;font-size:14px;color:#202124">']
+    b.append('<p style="margin:0 0 14px">Hi Simon,</p>')
+    b.append('<p style="margin:0 0 16px">Tomorrow morning these go out to <b>%s</b> for %s:</p>'
+             % (html.escape(str(client)), html.escape(str(show_h))))
+    for thread, step in rows:
+        url = "%s?t=%s&a=custhave&th=%s" % (APPROVE_BASE, token, thread)
+        b.append('<div style="border:1px solid #e6e6e6;border-radius:10px;padding:12px 14px;margin:0 0 10px">')
+        b.append('<div style="font-weight:bold;margin-bottom:9px">%s: %s</div>'
+                 % (html.escape(CUST2_THREAD_LABEL.get(thread, thread)),
+                    html.escape(CUST2_STEP_LABEL.get(step, step))))
+        b.append('<a href="%s" style="display:inline-block;background:#1155cc;color:#fff;'
+                 'text-decoration:none;font-weight:bold;padding:8px 16px;border-radius:8px">%s</a>'
+                 % (html.escape(url), html.escape(CUST2_HAVE_LABEL.get(thread, "Already have it"))))
+        b.append('</div>')
+    b.append('<p style="color:#5f6368;margin:16px 0 0">Click a button if you already have that one. '
+             'It will not send, and nor will anything that would have followed it on that thread.</p>')
+    b.append('<p style="color:#5f6368;margin:8px 0 0">Otherwise there is nothing to do. '
+             'They send themselves in the morning.</p></div>')
+    return "".join(b)
+
 
 def _blocked_alert_html(rows):
     """Immediate 'an email just got paused' alert to Simon. rows: [(client_name, key, [blanks], deal_id)]."""
@@ -755,9 +902,24 @@ MO=["January","February","March","April","May","June","July","August","September
 def _ord(n):
     return f"{n}{'th' if 11<=n%100<=13 else {1:'st',2:'nd',3:'rd'}.get(n%10,'th')}"
 def _d(v):
+    """A date, or None for anything unparseable.
+
+    ⚠⚠ IT USED TO RAISE, AND THREE CALLERS FEED IT A STORED cue_state VALUE - so one junk
+       `sent` string anywhere in the pipeline took down the WHOLE SWEEP, not just that deal.
+       (_flag_suppressed's customization_remind_60 branch, the `after_sent:` anchor, and the
+       round-two gate; the first two were latent from the day they shipped.) Every caller already
+       has a `if not x` path, because None has always been possible for a NULL column, so
+       degrading is strictly safer than a crash - and it is the same rule this project already
+       applies on the SQL side, where these comparisons are deliberately made as ISO TEXT with no
+       ::date cast "so a malformed value cannot raise".
+    ⚠ Found by a cross-language test feeding it `{"sent": "nope"}`, not in production.
+    """
     if v is None: return None
     if isinstance(v,(datetime.date,datetime.datetime)): return v.date() if isinstance(v,datetime.datetime) else v
-    return datetime.date.fromisoformat(str(v)[:10])
+    try:
+        return datetime.date.fromisoformat(str(v)[:10])
+    except (ValueError, TypeError):
+        return None
 # "Mon Dec 12" - the format Simon asked for on {{Deadline}} and {{RemindDate}}
 # (2026-11-29: "a deadline in bold with the date 5 days before their event in mon Dec 12
 # format"). Mirror of _custDateShort in app.js and _custDateShort in run-due.js.
@@ -1219,6 +1381,8 @@ def _cue_send_date(d, key, base, off):
         return _ge_send_date(d, key)          # the forward-to-guests split; may be None
     if key == "customization_request":
         return _cr_send_date(d, sd)
+    if key in ("cust_pics_ask", "cust_triv_ask"):
+        return _cr_send_date(d, sd)   # the SAME rule: queued the moment it is required
     return sd
 
 
@@ -1650,6 +1814,10 @@ def main():
         for (key,anchor,off,mode,stages) in CUE:
             # customization/trivia chase stops once the trivia has been received
             if key=="customization_request" and d.get("trivia_received_at"): continue
+            # The eight round-two keys: one gate, ahead of BOTH branches, because every one of
+            # them is conditional on its own thread's item still being outstanding. A key outside
+            # CUST_THREADS returns False immediately, so this costs a dict lookup for the rest.
+            if _cust2_suppressed(key, d, st): continue
             # refer-won check-ins need a performer linked first
             if key in ("refer_won_daybefore","refer_won_after") and not d.get("performer_id"): continue
             # repeat clients: post-show emails become FLAG/manual (don't auto-send the same note yearly)
@@ -1756,8 +1924,14 @@ def main():
             V=merge_values(d,contact)
             blanks = missing_fields(t, e, V)
             _email_ok = bool(contact.get("email"))
-            if not _email_ok and not APPROVAL_MODE: continue
-            if blanks and not APPROVAL_MODE:
+            # ⚠⚠ A NO-QUEUE KEY MUST BEHAVE AS IF APPROVAL MODE WERE OFF IN ALL THREE PLACES.
+            #    These two guards and the hold below are written `not APPROVAL_MODE`, which is
+            #    true for an ordinary key because the queue catches the problem instead. Leave
+            #    them as they were and a no-queue key with no contact email falls straight
+            #    through to the send list and mails "", with nothing holding it.
+            _nq = eff in NO_QUEUE_MODES
+            if not _email_ok and (not APPROVAL_MODE or _nq): continue
+            if blanks and (not APPROVAL_MODE or _nq):
                 # PAUSE: a required merge field is blank -> do NOT send. Flag it so blocked_digest.py
                 # nags Simon daily and the re-check pass below auto-sends it once the field is filled.
                 was_blocked = bool(e.get("blocked"))
@@ -1776,7 +1950,7 @@ def main():
             if (st.get("magic_castle") or {}).get("sent"):   # invite already went out -> drop the "I'll email you the invite" heads-up
                 tbody = _strip_mc_headsup(tbody)
             body = e["body"] if e.get("body") is not None else render_html(tbody,V,signature)
-            if APPROVAL_MODE:
+            if APPROVAL_MODE and not _nq:
                 # Safety valve: if date_override puts this email in the future, never queue for approval.
                 # The primary guard is the send_date check above; this is a belt-and-suspenders fallback
                 # in case send_date was somehow stale when the check ran.
@@ -2165,6 +2339,68 @@ def main():
     if SEND and unblock: print("unblocked emails sent.")
 
     # ---- GCal!: on Closed Won, email Simon a calendar link every day until he saves the event URL ----
+    # ─── DAY-BEFORE WARNING for the round-two customization ladder ───────────────────
+    # One email per client per morning, the day before anything on either thread is due.
+    #
+    # ⚠⚠ THE ASKS ARE DELIBERATELY NOT WARNED ABOUT. Simon: "An instant ask gets no warning,
+    #    because there is no day before it." An ask is queued the moment the deal is required to
+    #    have customizations, so tomorrow is never knowably its day.
+    # ⚠⚠ IT ASKS THE REAL GATE, WITH today=TOMORROW. _cust2_suppressed takes `today` for exactly
+    #    this, so the warning can never name an email the sweep will then refuse - which is the one
+    #    way a warning like this goes wrong, by telling him something false about his own client.
+    # ⚠ It also runs the REAL missing_fields, because a no-queue email with a blank merge field is
+    #   PAUSED rather than sent, and "these go out tomorrow" would be wrong about it.
+    # ⚠ The offsets come from the CUE table itself, not a second copy, so a step that is re-dated
+    #   cannot be warned about on the wrong day.
+    TOMORROW = TODAY + datetime.timedelta(days=1)
+    _c2_offsets = [(k, off) for (k, a, off, m, stg) in CUE
+                   if k in CUST_THREADS and not k.endswith("_ask")]
+    warn_due = []
+    for d in deals:
+        if d.get("stage") != "closed_won": continue
+        show = _d(d.get("show_date"))
+        if not show or show < TOMORROW: continue
+        st = d.get("cue_state") or {}
+        if isinstance(st, str): st = json.loads(st or "{}")
+        contact = CB.get(d.get("primary_contact_id")) or {}
+        if not contact.get("email"): continue       # nothing will send tomorrow either
+        rows = []
+        for key, off in _c2_offsets:
+            if show + datetime.timedelta(days=off) != TOMORROW: continue
+            e = st.get(key) or {}
+            if e.get("sent") or e.get("cancelled"): continue
+            if _cust2_suppressed(key, d, st, today=TOMORROW): continue
+            t = TPL.get(key)
+            if not t: continue                      # template missing or inactive -> nothing sends
+            if missing_fields(t, e, merge_values(d, contact)): continue   # it will PAUSE, not send
+            rows.append((CUST_THREADS[key], key.rsplit("_", 1)[-1]))
+        if not rows: continue
+        w = st.get("_cust2warn") or {}
+        if w.get("for") == TOMORROW.isoformat(): continue       # already warned for that morning
+        # ⚠ The token is REUSED across days on purpose, so a button in an older warning still
+        #   works - "I already have the pictures" is true whenever he gets round to clicking it.
+        token = w.get("token") or secrets.token_urlsafe(18)
+        warn_due.append((d, contact, rows, token, st))
+    print(f"{TODAY}  -  {len(warn_due)} day-before warning(s) due")
+    for (d, contact, rows, token, st) in warn_due:
+        who = _cap_full(contact) or d.get("deal_name") or "deal"
+        _lines = ", ".join("%s %s" % (th, step) for th, step in rows)
+        print(f"  -> [warn] {who}  |  {_lines}")
+        if SEND:
+            V = merge_values(d, contact)
+            _r = mailer.send_email(
+                mailer.OWNER_ADDR,   # send_due has no OWNER_ADDR of its own
+                "Going out tomorrow for %s - %s" % (who, V.get("ShowDate") or ""),
+                _cust2_warning_html(who, V.get("ShowDate") or "", rows, token),
+                owner=True)
+            # ⚠ STAMPED ONLY AFTER A SEND THAT WENT. _safe_send swallows a failure and returns
+            #   None, so stamping first would mark the morning warned and he would never hear about
+            #   emails that are about to reach his client.
+            if _r is not None:
+                st["_cust2warn"] = {"for": TOMORROW.isoformat(), "token": token}
+                _save_cue(cur, d["id"], st, "_cust2warn")
+    if SEND and warn_due: print("day-before warnings sent.")
+
     gcal_due = []
     for d in deals:
         if d.get("stage") != "closed_won": continue
