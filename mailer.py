@@ -20,9 +20,24 @@ def is_owner_addr(to_email, cfg=None):
     a = str(to_email or "").strip().lower()
     return a == OWNER_ADDR or (bool(cfg) and a == str(cfg.get("from_email") or "").strip().lower())
 
+# /!\/!\ A SUBJECT THAT ALREADY CARRIES ITS OWN TAG KEEPS IT, AND GETS NO "smCRM".
+#     Simon asked twice, in these words, for the new-lead subject to read exactly
+#     "<laptop>New lead:" - no space and no smCRM - so public.submit_booking emits the finished
+#     subject and this must not rewrite it.
+#     /!\ THE COST, WHICH IS HIS DECISION AND NOT AN OVERSIGHT: that is the one email to him with
+#        no "smCRM" in its subject, so an inbox rule keyed on that word will not catch a new lead.
+#        He was told, twice, and asked for it anyway.
+#     /!\ KEEP THIS NARROW. It is an exemption from a rule every other owner email depends on, so
+#        it names ONE subject shape. "anything starting with the laptop" would exempt everything,
+#        because that is what the tag itself starts with.
+_SELF_TAGGED = re.compile(r"^\s*\U0001F4BB\uFE0F?New lead\b")
+
 def smcrm_subject(subject):
     """Idempotent: normalises any existing (computer-emoji) smCRM / [smCRM] tag instead of doubling it."""
-    return "\U0001F4BB smCRM " + _SMCRM_TAG.sub("", str(subject or "")).lstrip()
+    t = str(subject or "")
+    if _SELF_TAGGED.match(t):
+        return t.lstrip()
+    return "\U0001F4BB smCRM " + _SMCRM_TAG.sub("", t).lstrip()
 
 # Signature card image: embedded INLINE (Content-ID) so email clients render it without the
 # recipient clicking "display images" (which they must do for remote-URL images).
