@@ -20,17 +20,18 @@ def is_owner_addr(to_email, cfg=None):
     a = str(to_email or "").strip().lower()
     return a == OWNER_ADDR or (bool(cfg) and a == str(cfg.get("from_email") or "").strip().lower())
 
-# /!\/!\ A SUBJECT THAT ALREADY CARRIES ITS OWN TAG KEEPS IT, AND GETS NO "smCRM".
-#     Simon asked twice, in these words, for the new-lead subject to read exactly
-#     "<laptop>New lead:" - no space and no smCRM - so public.submit_booking emits the finished
-#     subject and this must not rewrite it.
-#     /!\ THE COST, WHICH IS HIS DECISION AND NOT AN OVERSIGHT: that is the one email to him with
-#        no "smCRM" in its subject, so an inbox rule keyed on that word will not catch a new lead.
-#        He was told, twice, and asked for it anyway.
-#     /!\ KEEP THIS NARROW. It is an exemption from a rule every other owner email depends on, so
-#        it names ONE subject shape. "anything starting with the laptop" would exempt everything,
-#        because that is what the tag itself starts with.
-_SELF_TAGGED = re.compile(r"^\s*\U0001F4BB\uFE0F?New lead\b")
+# /!\/!\ TWO SUBJECT SHAPES ARE EXEMPT, AND BOTH ARE HIS OWN WORDING.
+#     "<laptop>New lead:" (2026-11-30) and "<laptop> !! GCal!" (2026-12-01, "so i get emails that
+#     have the new prefix [laptop] !! GCal! anywhere the prefix used to be [laptop] smCRM
+#     !!(calendar) GCal!").
+#     /!\ THE COST, WHICH IS HIS DECISION: neither carries "smCRM", so an inbox rule keyed on that
+#        word catches neither a new lead nor a GCal! reminder.
+#     /!\ WITHOUT THE EXEMPTION THE LAPTOP APPEARS TWICE. _SMCRM_TAG requires "smCRM", so a
+#        leading laptop with no smCRM after it is not stripped and the subject becomes
+#        "<laptop> smCRM <laptop> !! GCal!".
+#     /!\ KEEP THIS NARROW. It names the two shapes and nothing else - "anything starting with the
+#        laptop" would exempt everything, because that is what the tag itself starts with.
+_SELF_TAGGED = re.compile(r"^\s*\U0001F4BB\uFE0F?(?:New lead\b|\s*\u203C\uFE0F?\s*GCal!)")
 
 def smcrm_subject(subject):
     """Idempotent: normalises any existing (computer-emoji) smCRM / [smCRM] tag instead of doubling it."""
