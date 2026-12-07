@@ -973,9 +973,13 @@ def _cap_full(contact):
     if full:    return _cap_first(full)
     return _cap_first(f or "")
 
-# ─── the deal's SECONDARY CONTACT, copied on its client email (Simon 2026-11-16) ──────────
-# `deals.secondary_contact_id` is a second person on the job - a planner, an assistant, a
-# co-host - who is CC'd on the deal's client-facing email.
+# ─── the deal's ADDITIONAL CLIENTS, copied on its client email ────────────────────────────
+# (Simon 2026-11-16 "have all emails for the deal go out to the secondary contact too";
+#  2026-12-06 "ADD additional client ... let me delete individual clients" + "Any number".)
+# `public.deal_contacts` holds everyone else on the job - a planner, an assistant, the payer -
+# each with a `contact_role`. It REPLACES `deals.secondary_contact_id`, which held exactly one
+# (retired 2026-12-06). See build/db/deal_contacts.sql, above all for why the MAIN client is
+# still deals.primary_contact_id and is never a row in that table.
 #
 # ⚠⚠ RESOLVED HERE, AT SEND TIME, AND NEVER STAMPED ONTO A CUE ENTRY. A stored entry does not
 #    re-render, so a cc written at queue time would miss everything already sitting in the
@@ -983,13 +987,28 @@ def _cap_full(contact):
 #    Reading the column at the send site is one place per sender, covers entries queued before
 #    the secondary was added, and keeps the house rule that the recipient comes from the
 #    DATABASE and never from the request.
-# ⚠⚠ MIRRORED in vercel-send/api/{run-due,send-now,approve-email,signed-pdf}.js. The one that
-#    matters most is approve-email.js: it sends every FLAG-mode email, and flag cues outnumber
-#    auto 22 to 14, so a copy missing there means most client email is quietly uncopied.
+# ⚠⚠ MIRRORED in vercel-send/api/_dealcc.js (imported by run-due, send-now, approve-email and
+#    signed-pdf). The one that matters most is approve-email.js: it sends every FLAG-mode email,
+#    and flag cues outnumber auto 22 to 14, so a copy missing there means most client email is
+#    quietly uncopied. Keep _CC_ROLES and the signature rule in step with that file.
 _SIGN_LINK = re.compile(r"sign\.html\?token=", re.I)
 
+# ⚠⚠⚠ FOUR OF THE SIX ROLES ARE COPIED, AND THIS TUPLE IS WHO RECEIVES CLIENT EMAIL.
+#     `public.contact_role` is (booker, payer, vip, day_of_ops, planner, assistant).
+#       copied     - booker, payer, planner, assistant: the people transacting the booking.
+#       NOT copied - `vip`, the guest of honour: fees, deposits and payment chases are not theirs
+#                    to read, and on a surprise party they are the one person who must not see it.
+#                  - `day_of_ops`, who runs the event on the day and has no part in a rebook
+#                    email eight months later.
+#     Not hypothetical: the one row the table held before 2026-12-06 is a `day_of_ops` on a
+#     closed_won deal whose `rebook` falls due 2027-01-02, so copying every role would have put a
+#     client's event-day contact on a rebook email four weeks after this shipped.
+#     ⚠ MIRROR of CC_ROLES in _dealcc.js. A role added to the enum is not copied until it is
+#       named in BOTH, which is the safe direction.
+_CC_ROLES = ("booker", "payer", "planner", "assistant")
+
 def _deal_cc(d, body, CB, to=""):
-    """The secondary contact's address for this send, or None.
+    """The additional clients' addresses for this send as a list, or None when there are none.
 
     ⚠⚠ NOBODY IS COPIED ON A SIGNATURE REQUEST (Simon 2026-11-16: "Not the signature one").
        `_contract_<id>` and `_ctupd_<id>_<ts>` carry a sign.html?token= link, and that link is
@@ -998,20 +1017,35 @@ def _deal_cc(d, body, CB, to=""):
        keys: a key list is five copies that drift, and the next signature-bearing key added
        would silently inherit the CC. A link cannot be added without the body carrying it.
     """
-    sid = d.get("secondary_contact_id")
-    if not sid:
+    rows = d.get("deal_contacts") or []
+    if not rows:
         return None
     if body and _SIGN_LINK.search(body):
         return None
-    sc = CB.get(sid) or {}
-    addr = (sc.get("email") or "").strip()
-    if not addr:
-        return None
     # Never copy the address the mail is already going to - a self-CC reads as a system fault,
-    # and the secondary contact IS the primary on some deals (a planner booking for herself).
-    if addr.lower() == (to or "").strip().lower():
-        return None
-    return addr
+    # and an additional client IS the primary on some deals (a planner who books for herself and
+    # then hands the deal over). Seeding `seen` with the To address does that and the duplicate
+    # check in one pass: one person can hold two roles on a deal (planner AND payer), which the
+    # table's unique key allows, so without it they would be copied twice.
+    seen = set()
+    _t = (to or "").strip().lower()
+    if _t:
+        seen.add(_t)
+    out = []
+    for r in rows:
+        if (r.get("role") or "") not in _CC_ROLES:
+            continue
+        addr = ((CB.get(r.get("contact_id")) or {}).get("email") or "").strip()
+        if not addr:
+            continue                       # on the deal, but no address on file
+        k = addr.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(addr)
+    # A LIST now, not one address (mailer.send_email already accepts either). None rather than []
+    # when empty, so every `if _cc` call site keeps working unchanged.
+    return out or None
 
 def merge_values(deal, contact):
     sd=_d(deal.get("show_date"))
@@ -1692,7 +1726,7 @@ def main():
             "performer_id","commission_amount","proposal_sent_at","photos_received_at","photos_notified_at",
             "deal_name","cue_state","stage_changed_at","created_at","primary_contact_id","gcal_url",
             "deposit_status","deposit_paid_at","require_trivia","send_stage_intro","photo_goh_limit","photo_guest_limit",
-            "last_client_reply_at","secondary_contact_id","has_poster"]
+            "last_client_reply_at","has_poster"]
     # EGRESS: fetch only deals this run can act on (was: all 512 rows incl. every cue_state, ~1MB/run).
     # Kept sets (mirror every pass below — update BOTH when adding a pass):
     #   * CUE stages (incl. gcal/w9/gig check-ins/magic-castle-cw subsets of these)
@@ -1741,11 +1775,29 @@ def main():
     """
     cur.execute("select "+",".join(cols_d)+" from deals where "+_sweep_where)
     deals=[dict(zip(cols_d,r)) for r in cur.fetchall()]
+    # The deal's ADDITIONAL CLIENTS. One query for the whole sweep, not a lookup per deal - the
+    # table normally holds a handful of rows in total. Attached to each deal under the same key
+    # _dealcc.js's PostgREST embed produces, so the two copies of _deal_cc read the same shape.
+    # ⚠⚠ THIS MUST STAY ABOVE _cids: those contact ids have to be in the same contacts query, or
+    #    _deal_cc() finds no email in CB and the client is SILENTLY never CC'd.
+    # ⚠ Every deal in scope is given a list, even an empty one, so _deal_cc never sees a missing
+    #   key and cannot tell "no extra clients" apart from "not fetched".
+    _ddids=[d["id"] for d in deals]
+    _DC={}
+    if _ddids:
+        cur.execute("select deal_id, contact_id, role::text from deal_contacts where deal_id::text = any(%s)",
+                    ([str(x) for x in _ddids],))
+        for _did,_cid,_role in cur.fetchall():
+            _DC.setdefault(_did,[]).append({"contact_id":_cid,"role":_role})
+    for d in deals:
+        d["deal_contacts"]=_DC.get(d["id"],[])
     # EGRESS: fetch only the contacts on the actionable deals (was: all ~2,700 contacts every run).
     # Every CB lookup below is CB.get(deal.primary_contact_id) for a deal in `deals`, so this is complete.
-    # ⚠ secondary_contact_id is pulled into the SAME query, not a second one: _deal_cc() looks the
-    #   secondary contact up in CB, so a secondary missing from here would silently never be CC'd.
-    _cids=list({str(x) for d in deals for x in (d.get("primary_contact_id"), d.get("secondary_contact_id")) if x})
+    # ⚠ The additional clients are pulled into the SAME query, not a second one: _deal_cc() looks
+    #   each one up in CB, so one missing from here would silently never be CC'd.
+    _cids=list({str(x) for d in deals
+                for x in [d.get("primary_contact_id")] + [r.get("contact_id") for r in d["deal_contacts"]]
+                if x})
     if _cids:
         cur.execute("select id,first_name,last_name,full_name,name_pronunciation,email,phone_mobile,phone_other from contacts where id::text = any(%s)", (_cids,))
         CB={r[0]:dict(zip(["id","first_name","last_name","full_name","name_pronunciation","email","phone_mobile","phone_other"],r)) for r in cur.fetchall()}
@@ -2054,7 +2106,7 @@ def main():
           + ('' if _cad_ok else f'  [holding: outside 9am-9pm ET window, now {tz.hour()}:00 ET]'))
     for (d,key,to,subj,body,st) in due:
         _cc=_deal_cc(d, body, CB, to)
-        print(f"  -> {to}{('  cc:'+_cc) if _cc else ''}  |  [{key}]  {subj[:70]}")
+        print(f"  -> {to}{('  cc:'+', '.join(_cc)) if _cc else ''}  |  [{key}]  {subj[:70]}")
         if SEND and _cad_ok:
             # THREADING: pictures and trivia are separate conversations, so a follow-up carries
             # In-Reply-To/References back to that thread's first email. A non-cust key gets {} and
@@ -2366,7 +2418,7 @@ def main():
     print(f"{TODAY}  -  {len(unblock)} paused email(s) now complete -> sending")
     for (d,key,to,subj,body,st) in unblock:
         _cc=_deal_cc(d, body, CB, to)
-        print(f"  -> [unblocked] {to}{('  cc:'+_cc) if _cc else ''}  |  [{key}]  {subj[:60]}")
+        print(f"  -> [unblocked] {to}{('  cc:'+', '.join(_cc)) if _cc else ''}  |  [{key}]  {subj[:60]}")
         if SEND:
             # THREADING: pictures and trivia are separate conversations, so a follow-up carries
             # In-Reply-To/References back to that thread's first email. A non-cust key gets {} and
