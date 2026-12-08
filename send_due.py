@@ -608,6 +608,43 @@ def _authorize_email_html(rows):
 # (days_before_show, label). Best-guess cadence - adjust freely.
 SELF_CHECKINS = [(7,"in 1 week"), (3,"in 3 days"), (1,"tomorrow"), (0,"TODAY")]
 
+# THANK WHOEVER RECOMMENDED ME: the DAY AFTER the show. Its twin - the one on the Closed Won move -
+# is browser-side (queueRefThank in app.js), because only the browser knows "he just moved it" and
+# 209 deals are already closed_won, so a sweep version would need a stage_changed_at bound or it
+# would back-fire on every gig he has ever played.
+#
+# Simon, 2026-12-07: "add reminder to thank the person who recommended me for each show. send me
+# one when i move a gig to closed won, and one the day after the show. do this whether i have a
+# referal name or not. only do not send this if the referal type is internet or google only."
+#
+# THE SKIP LIST IS A LEAD SOURCE TEST, NOT A referred_by TEST - "whether i have a referal name or
+# not" in as many words, and referred_by is filled on 8 won deals in the system's whole history.
+# A lead source that is NOT SET still sends: null is neither internet nor google, and it is the
+# commonest state by far. He named only the two, so media / postcard / team_outreach DO get the
+# reminder; sending is the safe direction, because he can ignore a nudge and cannot un-miss a
+# thank you.
+# MIRRORED IN app.js (REF_THANK_SKIP / _refThankSum). Change one, change the other.
+REF_THANK_SKIP = ("google_search", "social_media")
+
+def _ref_thank_sum(d):
+    """The one-line summary both halves show. app.js's _refThankSum must produce the same string
+    (its titl() only swaps underscores for spaces, which is what this does)."""
+    who = (d.get("referred_by") or "").strip()
+    src = (d.get("lead_source") or "")
+    src = str(src).replace("_", " ") if src else "lead source not set"
+    return ("Referred by %s" % who if who else "No referral name on file") + " \u00b7 " + src
+
+def _ref_thank_email(title, summ, V):
+    """The fallback body, used ONLY when the CRM message could not be published (msg.deliver's
+    gate). Deliberately tiny - the CRM row is the real surface and carries no body either."""
+    return ("<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:15px;color:#111\">"
+            "<p style=\"font-size:17px;font-weight:bold;margin:0 0 8px\">%s</p>"
+            "<p style=\"margin:0 0 14px;color:#444\">%s</p>"
+            "<p style=\"margin:0\">Show: %s%s</p></div>") % (
+        html.escape(title), html.escape(summ),
+        html.escape(str(V.get("ShowDate") or "")),
+        (" &middot; " + html.escape(str(V.get("Venue")))) if V.get("Venue") else "")
+
 def _parse_time(s):
     if not s: return None
     m=re.match(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?", str(s), re.I)
@@ -1726,7 +1763,7 @@ def main():
             "performer_id","commission_amount","proposal_sent_at","photos_received_at","photos_notified_at",
             "deal_name","cue_state","stage_changed_at","created_at","primary_contact_id","gcal_url",
             "deposit_status","deposit_paid_at","require_trivia","send_stage_intro","photo_goh_limit","photo_guest_limit",
-            "last_client_reply_at","has_poster"]
+            "last_client_reply_at","has_poster","lead_source","referred_by"]
     # EGRESS: fetch only deals this run can act on (was: all 512 rows incl. every cue_state, ~1MB/run).
     # Kept sets (mirror every pass below — update BOTH when adding a pass):
     #   * CUE stages (incl. gcal/w9/gig check-ins/magic-castle-cw subsets of these)
@@ -2798,6 +2835,51 @@ def main():
             else:
                 print("    !! NOT stamping %s - it reached neither the CRM nor your inbox" % key)
     if SEND and self_due: print("self check-ins published + marked.")
+
+    # ---- "thank whoever recommended me": the DAY AFTER the show ----
+    # Its twin on the Closed Won move lives in app.js (queueRefThank); see REF_THANK_SKIP above for
+    # why the skip list is a lead_source test and why an unset source still sends.
+    refthank_due = []
+    for d in deals:
+        if d.get("stage") not in ("closed_won","booked"): continue
+        sd = _d(d.get("show_date"))
+        if not sd or sd + datetime.timedelta(days=1) != TODAY: continue
+        if str(d.get("lead_source") or "") in REF_THANK_SKIP: continue
+        st = d.get("cue_state") or {}
+        if isinstance(st,str): st=json.loads(st or "{}")
+        r = st.get("_refthank") or {}
+        if not isinstance(r,dict): r={}
+        if r.get("after"): continue                      # one per deal, ever
+        contact = CB.get(d.get("primary_contact_id")) or {}
+        V = merge_values(d, contact)
+        who = V["ClientFullName"] or (d.get("deal_name") or "the booking")
+        refthank_due.append((d, who, _ref_thank_sum(d), V))
+    print(f"{TODAY}  -  {len(refthank_due)} 'thank the referrer' reminder(s) due")
+    for (d, who, _summ, V) in refthank_due:
+        _title = "Show was yesterday - thank whoever recommended you: %s" % who
+        print("  -> [refthank] %s" % _title[:72])
+        if SEND:
+            # msg.deliver, so a failed publish still EMAILS rather than losing the reminder - the
+            # gate the msg module's docstring exists to state.
+            _rmid, _rmailed = msg.deliver(
+                cur, "refthank", _title,
+                lambda: mailer.send_email(self_to, "\U0001f4bb " + _title,
+                                          _ref_thank_email(_title, _summ, V)),
+                summary=_summ, deal_id=d["id"],
+                url="%s/?deal=%s" % (CRM_BASE, d["id"]),
+                label="the 'thank the referrer' reminder for %s" % who)
+            if _rmid or _rmailed:
+                cur.execute("select cue_state from deals where id=%s",(d["id"],))   # read-modify-write (avoid clobber)
+                cs=cur.fetchone()[0] or {}
+                if isinstance(cs,str): cs=json.loads(cs or "{}")
+                _r = cs.get("_refthank") or {}
+                if not isinstance(_r,dict): _r={}
+                _r["after"]=TODAY.isoformat()
+                cs["_refthank"]=_r
+                _save_cue(cur, d["id"], cs, "_refthank")
+            else:
+                print("    !! NOT stamping _refthank.after - it reached neither the CRM nor your inbox")
+    if SEND and refthank_due: print("thank-the-referrer reminders published + marked.")
 
     # ---- trivia-received notifications: email Simon when a client submits the trivia form ----
     triv_to = "simon@thesimonshow.com"
