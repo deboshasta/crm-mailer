@@ -478,6 +478,10 @@ def _flag_suppressed(key, d):
         # has always had on these two; the engine simply never implemented its half.
         is_family = (d.get("event_type") == "family")
         return is_family if key == "rebook" else (not is_family)
+    if key == "closed_lost_daybefore":
+        # "I wanted to wish you an unforgettably great event" cannot go out after the event.
+        # Simon had been cancelling this by hand; see _cl_show_past.
+        return _cl_show_past(d)
     if key == "stage_intro":
         return not d.get("send_stage_intro")
     return False
@@ -1499,6 +1503,10 @@ def _cue_send_date(d, key, base, off):
     sd = base + datetime.timedelta(days=off)
     if key in ("guest_excited", "guest_excited_2"):
         return _ge_send_date(d, key)          # the forward-to-guests split; may be None
+    if key == "closed_lost_after":
+        # TODAY when the day-before step was skipped, so the ladder does not stall; see
+        # _cl_after_send_date for why the show-is-past test alone would move the normal cadence.
+        return _cl_after_send_date(d, sd)
     if key in ("cust_pics_ask", "cust_triv_ask"):
         # Queued the moment it is required. This WAS customization_request's rule and is now the
         # two round-two asks' only caller; _cr_send_date keeps its name and its history.
@@ -1528,6 +1536,64 @@ def _cr_send_date(d, anchored):
     if show and show >= TODAY and anchored > TODAY:
         return TODAY
     return anchored
+
+
+def _cl_show_past(d):
+    """Has this deal's show already happened? Mirror of the app's _clShowPast.
+
+    Simon, 2026-12-21: "if i add a deal to closed lost, and the date has past, skip the first item
+    in the ladder (hope it's a hit) and move on the the next one (re: hope it's a hit) immediately."
+
+    Those two parentheticals are the two SUBJECT LINES:
+      closed_lost_daybefore -> "Hope it's a hit"      - "I wanted to wish you an unforgettably
+                                                        great event" - FUTURE tense
+      closed_lost_after     -> "re: Hope it's a hit"  - "How was it? I bet it was a big hit."
+
+    So the first one is a claim about an event that has not happened yet, and must never go out
+    after it has. *Measured 2026-12-21 over 319 closed_lost deals with a show date: 15 were marked
+    lost AFTER the show, ONE of them actually sent the wrong-tense email (marjorie aroca - show
+    Nov 1, marked lost Nov 6, and BOTH emails went out that same day), and Simon had cancelled it
+    by hand on 5 of the others. This automates the cancelling he was already doing.*
+
+    ⚠⚠ IT ASKS ABOUT THE SHOW, NOT ABOUT WHEN THE STAGE CHANGED, and that is deliberate. The
+       premise of the sentence in the email is "your event is coming", so what makes it wrong is
+       the event being past - whenever the deal was marked lost. `?a=closelost`'s repair path
+       un-cancels BOTH keys on an already-lost deal and leaves stage_changed_at alone, which
+       approve-email's own note calls "correct at click time and wrong three days late"; keying on
+       the show is what also covers that case.
+    """
+    sd = _d(d.get("show_date"))
+    return bool(sd and sd < TODAY)
+
+
+def _cl_after_send_date(d, anchored):
+    """When "re: Hope it's a hit" is due. Mirror of the app's _clAfterDate. Normally show + 2.
+
+    Brought forward to TODAY only when the first step was SKIPPED, so the ladder does not stall for
+    a day or two after Simon marks a past-show deal lost - the "move on to the next one
+    immediately" half of his instruction.
+
+    ⚠⚠ THE show-is-past TEST ALONE IS NOT ENOUGH, and using it on its own would quietly move the
+       NORMAL cadence. On the ordinary path (marked lost weeks before the show) the day-before email
+       really did queue at show - 1, and the day AFTER the show that test is true too - so
+       show + 2 would become show + 1 for every one of the 319 lost deals, which nobody asked for.
+       The extra condition is therefore "the first step never happened": sent, or sitting in the
+       approval queue, means it did.
+    ⚠ A day-before step Simon CANCELLED by hand also counts as not-happened, so the ladder moves
+      straight on. That matches what he asked for on the closed_won chain - cancelling should
+      advance the cadence as if approved, without sending anything.
+
+    ⚠⚠ IT IS DEAD CODE ON EVERY CASE THAT HAS EVER OCCURRED, AND THAT IS NOT A REASON TO DROP IT.
+       *Measured: the smallest gap in all 15 marked-after-show deals is 2 days, so show + 2 had
+       already passed and `closed_lost_after` fired the same day regardless.* It only bites when a
+       deal is marked lost 0 or 1 days after its show, which has not happened yet.
+    """
+    if not _cl_show_past(d):
+        return anchored                      # show still ahead: the normal cadence, untouched
+    st = (d.get("cue_state") or {}).get("closed_lost_daybefore") or {}
+    if st.get("sent") or st.get("pending_approval"):
+        return anchored                      # the first step really happened - keep show + 2
+    return TODAY
 
 
 def _ge_send_date(d, key):
