@@ -1,7 +1,8 @@
 name: CRM self-nags
 
 # ---------------------------------------------------------------------------
-# The three self-nags (inquiry-leads, likely-no, proposal-not-sent) are
+# The four self-nags (inquiry-leads, likely-no, proposal-not-sent,
+# unclosed-soon) are
 # once-a-day reminders TO Simon. They used to run on every 20-min mailer
 # sweep (~41x/day), re-fetching all deals each time just to no-op — pure
 # egress waste, since each script self-gates to at most once/day per deal.
@@ -50,6 +51,14 @@ jobs:
         run: python likely_no_nag.py --send
       - name: Proposal-not-sent self-nag
         run: python proposal_notsent_nag.py --send
+      # A deal still OPEN while its show is <=4 days away, warned about on the strip once a
+      # day: "(client) show on (date) move to closed lost if not booked" (Simon, 2026-12-21).
+      # Strip only - no email and no bubble - so it needs nothing from this job but a daily
+      # run with DB creds. Its once-a-day guard reads crm_messages.created_at, so the 18:00
+      # run is a deliberate no-op rather than a second warning. The likely_no stage is
+      # EXCLUDED because the step above it already covers that one; see unclosed_soon_nag.py.
+      - name: Unclosed deal with the show close
+        run: python unclosed_soon_nag.py --send
       # Integrity check, not a nag: alerts (error_log -> phone push) if a `_sending` transient has
       # been STORED in cue_state, which hides that email from the approval queue for ever while
       # approve_counts() keeps counting the deal. Silent unless something is wrong; its own 20h
