@@ -72,6 +72,52 @@ def feed_items(key):
         return json.loads(r.read().decode("utf-8", "replace")).get("items", [])
 
 
+def _queued_at(item):
+    """The UTC instant this approval entered the approval queue, or None if it cannot be bounded.
+
+    ⚠⚠ THIS IS THE WHOLE FIX OF 2026-12-21. It used to parse pending_since - a DATE - as
+       MIDNIGHT UTC, so the "age" it computed was simply the current UTC hour of day. Every one of
+       the 16 alerts between 2026-10-25 and 2026-12-21 was a false alarm, and the reported "unseen
+       Nh" reproduces hours-since-midnight-UTC exactly in all of them. Worse, in every case that
+       could be matched to its entry the approval had been queued 2 to 11 SECONDS earlier, by the
+       SAME sweep: send_due.py queues approvals at step 1 of mailer.yml and this file runs at
+       step 8, so the watchdog was alarming about work it had just created.
+    ⚠⚠ THAT WAS NOT MERELY NOISE. The alarm is rate limited to one error_log row per calendar
+       day, so a false alarm BURNS that day's only alert - and a genuinely stranded approval later
+       the same day would then be logged with no phone push and no AHK dialog. Since the authorize
+       email stopped being sent on 2026-10-25 this is the only safety net left.
+
+    ⚠ approval_queued_at is the real stamp send_due.py writes, so prefer it outright.
+    ⚠ It is ABSENT on anything queued by the browser (_bookpick_, _later_, _ctupd_, _depreceipt_,
+      _custremind_, _coi_), by run-due.js (magic_castle), or before 2026-10-25 - and those are real
+      approvals with no email fallback either, so they must still be watched. For them the entry
+      was queued somewhere inside pending_since's Eastern day, so the YOUNGEST it can possibly be
+      is the END of that day. Measuring from there can never over-state an age, which is the only
+      direction that matters: too old = a false alarm that burns the day, too young = one more
+      sweep before a real one is reported.
+    ⚠ End-of-Eastern-day is taken as D+1 05:00 UTC, which is exact under EST and an hour late
+      under EDT - late being the conservative side. Deliberately NOT tz.py: a fixed, always-safe
+      bound needs no DST rule and cannot be wrong in the dangerous direction.
+    """
+    q = (item.get("approval_queued_at") or "").strip()
+    if q:
+        try:
+            return datetime.datetime.strptime(q[:19], "%Y-%m-%dT%H:%M:%S").replace(
+                tzinfo=datetime.timezone.utc)
+        except Exception:
+            pass                                  # malformed stamp -> fall through to the floor
+    d = (item.get("pending_since") or "").strip()
+    if d:
+        try:
+            day = datetime.datetime.strptime(d[:10], "%Y-%m-%d").date()
+            return datetime.datetime.combine(day + datetime.timedelta(days=1),
+                                             datetime.time(5, 0),
+                                             tzinfo=datetime.timezone.utc)
+        except Exception:
+            pass
+    return None
+
+
 def main():
     key = (os.environ.get("BAMFAM_FEED_KEY") or "").strip()
     if not key:
@@ -137,6 +183,10 @@ def main():
     # ⚠⚠ IT ALARMS ON AN UNSEEN **APPROVAL**, NOT ON ACK HEALTH IN GENERAL. The block above is
     #    deliberately report-only because a phone that is off, away or asleep is normal; what is
     #    NOT normal is a client email waiting for approval that the phone has never once received.
+    # ⚠⚠⚠ THE AGE IS MEASURED FROM approval_queued_at, NEVER FROM pending_since AS A DATE.
+    #    pending_since is a DATE, so parsing it as midnight UTC made "age" the UTC hour of day and
+    #    fired 16 false alarms in a row - see _queued_at() for the full account and why a false
+    #    alarm here is worse than none. pie_approvals() carries approval_queued_at for this.
     # ⚠ 12 HOURS, not one or six: the phone polls every 30 min and on unlock, but Android Doze can
     #   hold a background poll for most of a night, so a shorter window would alarm most mornings -
     #   the same false-alarm reasoning that keeps last_suggest_run out of heartbeat.py. 12h is
@@ -145,18 +195,14 @@ def main():
     #   the instruction it exists to make safe.
     try:
         stale = []
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
         for i in feed.values():
             if i.get("kind") != "approval" or i.get("seen_at"):
                 continue
-            q = i.get("pending_since")
-            if not q:
+            qt = _queued_at(i)                    # see _queued_at: NOT midnight-UTC of a date
+            if qt is None:
                 continue
-            try:
-                qt = datetime.datetime.strptime(str(q)[:10], "%Y-%m-%d").replace(
-                    tzinfo=datetime.timezone.utc)
-            except Exception:
-                continue
-            age_h = (datetime.datetime.now(datetime.timezone.utc) - qt).total_seconds() / 3600.0
+            age_h = (now_utc - qt).total_seconds() / 3600.0
             if age_h >= PIE_STALE_ALERT_H:
                 stale.append((i.get("id"), i.get("title"), age_h))
         if stale:
