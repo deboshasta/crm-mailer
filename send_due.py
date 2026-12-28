@@ -258,11 +258,14 @@ CUE = [
     # ahead, exactly as it does for customization_request. ⚠ Mirrored in app.js's CUE table.
     # ⚠ -21 is only the FLOOR on the two asks, reached solely for a show already in the past -
     #   and _cust2_suppressed refuses one of those outright.
-    ("cust_pics_ask","show",-21,"send",("closed_won",)),
+    # ⚠⚠ THE TWO ASKS ARE "flag" SINCE 2026-12-28 (Simon: "Use approval queue"): always queued,
+    #   whatever settings.approval_mode says. The follow-ups stay "send", but only on a morning he
+    #   was warned about - see _cust2_warned.
+    ("cust_pics_ask","show",-21,"flag",("closed_won",)),
     ("cust_pics_nudge30","show",-30,"send",("closed_won",)),
     ("cust_pics_chase14","show",-14,"send",("closed_won",)),
     ("cust_pics_last7","show",-7,"send",("closed_won",)),
-    ("cust_triv_ask","show",-21,"send",("closed_won",)),
+    ("cust_triv_ask","show",-21,"flag",("closed_won",)),
     ("cust_triv_nudge30","show",-30,"send",("closed_won",)),
     ("cust_triv_chase14","show",-14,"send",("closed_won",)),
     ("cust_triv_last7","show",-7,"send",("closed_won",)),
@@ -453,6 +456,22 @@ def _cust2_suppressed(key, d, st, today=None):
         if not _sent or (show - _sent).days <= CUST_NUDGE_DAYS:
             return True
     return False
+
+
+def _cust2_warned(key, st):
+    """Was Simon warned yesterday that THIS email goes out today?
+
+    A follow-up skips the approval queue only because the day-before warning replaces the click.
+    One that comes due with no warning (already overdue when the ladder was switched on, held back
+    by the gap rule, or the warning failed to send) is queued for approval instead.
+    ⚠ Per KEY, and never for one already waiting for approval: otherwise a warning about the
+      trivia thread would release a pictures nudge he had not approved yet.
+    """
+    if (st.get(key) or {}).get("pending_approval"):
+        return False
+    w = st.get("_cust2warn")
+    return (isinstance(w, dict) and w.get("for") == TODAY.isoformat()
+            and key in (w.get("keys") or []))
 
 
 def _flag_suppressed(key, d):
@@ -1969,6 +1988,31 @@ def main():
     if _retracted:
         print("retracted %d queued deposit chase(s) - deposit already paid / not required" % _retracted)
 
+    # ---- RETRACT queued customization emails that no longer apply (2026-12-28) -------------------
+    # _cust2_suppressed stops a NEW one being queued, but not one already waiting: the material
+    # arrived, the show passed, or a later step took over. Same shape as the deposit retraction.
+    # "customizations received" is the exact reason app.js's reviveAutoCancelledCustRequest looks
+    # for, so switching the requirement back on puts the ask back in the queue.
+    _cust_retracted = 0
+    for d in deals:
+        _st = d.get("cue_state") or {}
+        if isinstance(_st, str):
+            try: _st = json.loads(_st or "{}")
+            except ValueError: continue
+        for _k, _th in CUST_THREADS.items():
+            _e = _st.get(_k)
+            if not isinstance(_e, dict) or not _e.get("pending_approval"): continue
+            if _e.get("sent") or _e.get("cancelled"): continue
+            if not _cust2_suppressed(_k, d, _st): continue
+            _st[_k] = {**_e, "cancelled": True,
+                       "cancelled_reason": ("no longer applies" if _cust2_needed(_th, d)
+                                            else "customizations received")}
+            d["cue_state"] = _st
+            _cust_retracted += 1
+            if SEND: _save_cue(cur, d["id"], _st, _k)
+    if _cust_retracted:
+        print("retracted %d queued customization email(s) - no longer needed" % _cust_retracted)
+
     # ---- RE-DATE a queued "fun action" when the SHOW DATE has moved (Simon 2026-10-13) --------
     # "if the event date changes, the fun action email should be scheduled for the same intervals
     #  based on the new date. if it has already been sent it does not have to enter the cue again."
@@ -2024,6 +2068,8 @@ def main():
             if key in ("refer_won_daybefore","refer_won_after") and not d.get("performer_id"): continue
             # repeat clients: post-show emails become FLAG/manual (don't auto-send the same note yearly)
             eff = "flag" if (d.get("is_repeat") and (anchor=="after_thank_you" or (anchor=="show" and off>0))) else mode
+            # No day-before warning -> it waits for approval rather than sending itself.
+            if eff in NO_QUEUE_MODES and not _cust2_warned(key, st): eff = "flag"
             # R4: the client replied -> a pre-call chase / proposal follow-up becomes FLAG (never auto-sent)
             _replied = _client_replied(key, d, st)
             if _replied: eff = "flag"
@@ -2571,6 +2617,7 @@ def main():
             if show + datetime.timedelta(days=off) != TOMORROW: continue
             e = st.get(key) or {}
             if e.get("sent") or e.get("cancelled"): continue
+            if e.get("pending_approval"): continue     # waiting for his approval, so not sending itself
             if _cust2_suppressed(key, d, st, today=TOMORROW): continue
             t = TPL.get(key)
             if not t: continue                      # template missing or inactive -> nothing sends
@@ -2616,7 +2663,9 @@ def main():
             #   None, so stamping first would mark the morning warned and he would never hear about
             #   emails that are about to reach his client.
             if _r is not None:
-                st["_cust2warn"] = {"for": TOMORROW.isoformat(), "token": token}
+                st["_cust2warn"] = {"for": TOMORROW.isoformat(), "token": token,
+                                    # the exact emails named above - see _cust2_warned
+                                    "keys": ["cust_%s_%s" % (th, step) for th, step in rows]}
                 _save_cue(cur, d["id"], st, "_cust2warn")
     if SEND and warn_due: print("day-before warnings sent.")
 
