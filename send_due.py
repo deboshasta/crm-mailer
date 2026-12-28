@@ -388,6 +388,17 @@ def _cust2_last_sent(st, thread):
     return max(seen) if seen else None
 
 
+def _cust2_step_date(key, d, st):
+    """The day a follow-up is due: Simon's own date if he moved it, else the CUE offset."""
+    ov = (st.get(key) or {}).get("date_override")
+    if ov:
+        try: return datetime.date.fromisoformat(ov)
+        except (ValueError, TypeError): pass
+    show = _d(d.get("show_date"))
+    off = next((o for (k, a, o, m, s) in CUE if k == key), None)
+    return show + datetime.timedelta(days=off) if show and off is not None else None
+
+
 def _cust2_suppressed(key, d, st, today=None):
     """Should this key not go out at all? PER THREAD - pictures and trivia are independent
     ladders. It grew out of the round-one branch in _flag_suppressed, which was retired with those
@@ -417,8 +428,21 @@ def _cust2_suppressed(key, d, st, today=None):
     if step == "ask":
         return False
     asked = st.get("cust_%s_ask" % thread)
-    if not (isinstance(asked, dict) and asked.get("sent")):
-        return True        # never chase an ask the client never actually received
+    if not isinstance(asked, dict):
+        return True        # not asked yet
+    if not asked.get("sent"):
+        # ⚠⚠ CANCELLING THE ASK SKIPS THAT ONE EMAIL, NOT THE THREAD (Simon 2026-12-28: "if you
+        #    cancel, the next request will go out on (DATE)"). Still waiting for approval -> wait.
+        if not asked.get("cancelled"):
+            return True
+        # The nudge says "I said I'd give you a nudge", which only the ask ever said.
+        if step == "nudge30":
+            return True
+        # Never late: otherwise a step already past would replace the email he just
+        # cancelled within half an hour. One already queued stays queued.
+        due = _cust2_step_date(key, d, st)
+        if not (st.get(key) or {}).get("pending_approval") and (not due or due < today):
+            return True
     _sent = _d(asked.get("sent"))
     # ⚠⚠ THE DEADLINE FLOOR. All three follow-ups quote {{Deadline}} = show -
     #    CUST_DEADLINE_DAYS in the PRESENT tense ("the deadline for me to get them to the printer
@@ -1456,7 +1480,8 @@ def _quote_ask(st, key):
     if th != "pics" or key.endswith("_ask"):
         return ""
     ask = st.get("cust_pics_ask")
-    body = (ask or {}).get("body") if isinstance(ask, dict) else None
+    # Only an ask that really went out: a cancelled one still holds the body it was queued with.
+    body = ask.get("body") if isinstance(ask, dict) and ask.get("sent") else None
     if not body:
         return ""
     return ('<br><br><hr style="border:none;border-top:1px solid #dadce0;margin:20px 0">'
