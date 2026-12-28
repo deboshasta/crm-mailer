@@ -388,6 +388,38 @@ def _cust2_last_sent(st, thread):
     return max(seen) if seen else None
 
 
+def _cust2_waiting(thread, st):
+    """Every email on this thread sitting in the approval queue, OLDEST FIRST. Snoozed ones count.
+    Includes the drawer's manual `_custremind_<thread>_<ms>` reminders."""
+    out = []
+    for k, e in st.items():
+        if _thread_of(k) != thread or not isinstance(e, dict): continue
+        if not e.get("pending_approval") or e.get("sent") or e.get("cancelled"): continue
+        when = 0.0
+        try:
+            if str(k).startswith("_custremind_"): when = int(k.rsplit("_", 1)[-1]) / 1000.0
+            else: when = datetime.datetime.fromisoformat(
+                    str(e.get("approval_queued_at") or e.get("pending_since")).replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError): pass
+        out.append((when, _CUST2_ORDER.index(k.rsplit("_", 1)[-1])
+                    if k in CUST_THREADS else len(_CUST2_ORDER), k))
+    return [k for (_w, _o, k) in sorted(out)]
+
+_CUST2_ORDER = ("ask", "nudge30", "chase14", "last7")     # tie-break: the later step is the newer
+
+
+def _cust2_retract_reason(key, d, st):
+    """Why a QUEUED customization email should leave the queue by itself, or None to leave it.
+    ⚠ "A later step is due" is NOT a reason here: the older one is cancelled only once the newer
+      one is really in the queue (the replace pass), or the newer one would send itself."""
+    if not _cust2_needed(CUST_THREADS[key], d): return "customizations received"
+    show = _d(d.get("show_date"))
+    if not show or show < TODAY: return "no longer applies"
+    if not key.endswith("_ask") and show - datetime.timedelta(days=CUST_DEADLINE_DAYS) < TODAY:
+        return "no longer applies"
+    return None
+
+
 def _cust2_step_date(key, d, st):
     """The day a follow-up is due: Simon's own date if he moved it, else the CUE offset."""
     ov = (st.get(key) or {}).get("date_override")
@@ -432,9 +464,15 @@ def _cust2_suppressed(key, d, st, today=None):
         return True        # not asked yet
     if not asked.get("sent"):
         # ⚠⚠ CANCELLING THE ASK SKIPS THAT ONE EMAIL, NOT THE THREAD (Simon 2026-12-28: "if you
-        #    cancel, the next request will go out on (DATE)"). Still waiting for approval -> wait.
+        #    cancel, the next request will go out on (DATE)"). Still waiting for approval -> the
+        #    next step may come due and REPLACE it in the queue, but not within CUST2_MIN_GAP days.
         if not asked.get("cancelled"):
-            return True
+            if not asked.get("pending_approval"):
+                return True
+            queued = _d(asked.get("pending_since"))
+            if (not (st.get(key) or {}).get("pending_approval")
+                    and (not queued or (today - queued).days < CUST2_MIN_GAP)):
+                return True
         # The nudge says "I said I'd give you a nudge", which only the ask ever said.
         if step == "nudge30":
             return True
@@ -488,10 +526,10 @@ def _cust2_warned(key, st):
     A follow-up skips the approval queue only because the day-before warning replaces the click.
     One that comes due with no warning (already overdue when the ladder was switched on, held back
     by the gap rule, or the warning failed to send) is queued for approval instead.
-    ⚠ Per KEY, and never for one already waiting for approval: otherwise a warning about the
-      trivia thread would release a pictures nudge he had not approved yet.
+    ⚠ Per KEY, and never while anything on its thread is waiting for approval: the new one then
+      REPLACES that one in the queue instead of sending itself (Simon 2026-12-28).
     """
-    if (st.get(key) or {}).get("pending_approval"):
+    if _cust2_waiting(CUST_THREADS.get(key), st):
         return False
     w = st.get("_cust2warn")
     return (isinstance(w, dict) and w.get("for") == TODAY.isoformat()
@@ -2015,7 +2053,7 @@ def main():
 
     # ---- RETRACT queued customization emails that no longer apply (2026-12-28) -------------------
     # _cust2_suppressed stops a NEW one being queued, but not one already waiting: the material
-    # arrived, the show passed, or a later step took over. Same shape as the deposit retraction.
+    # arrived, or the show / printer deadline passed. Same shape as the deposit retraction.
     # "customizations received" is the exact reason app.js's reviveAutoCancelledCustRequest looks
     # for, so switching the requirement back on puts the ask back in the queue.
     _cust_retracted = 0
@@ -2024,14 +2062,13 @@ def main():
         if isinstance(_st, str):
             try: _st = json.loads(_st or "{}")
             except ValueError: continue
-        for _k, _th in CUST_THREADS.items():
+        for _k in CUST_THREADS:
             _e = _st.get(_k)
             if not isinstance(_e, dict) or not _e.get("pending_approval"): continue
             if _e.get("sent") or _e.get("cancelled"): continue
-            if not _cust2_suppressed(_k, d, _st): continue
-            _st[_k] = {**_e, "cancelled": True,
-                       "cancelled_reason": ("no longer applies" if _cust2_needed(_th, d)
-                                            else "customizations received")}
+            _why = _cust2_retract_reason(_k, d, _st)
+            if not _why: continue
+            _st[_k] = {**_e, "cancelled": True, "cancelled_reason": _why}
             d["cue_state"] = _st
             _cust_retracted += 1
             if SEND: _save_cue(cur, d["id"], _st, _k)
@@ -2270,6 +2307,22 @@ def main():
                     _save_cue(cur, d["id"], st, key)
                 continue
             due.append((d,key,contact["email"],subj,body,st))
+
+    # ---- ONE QUEUED REQUEST PER THREAD (Simon 2026-12-28) ---------------------------------------
+    # "if there are multiple requests of the same type for a deal in the cue, cancel all but the
+    #  most recent one." Pictures and trivia never cancel each other. Runs AFTER the loop, so the
+    # newer one is already queued. The live row is re-read first: he may have approved the older
+    # one since this sweep loaded, and writing our copy back would erase its `sent`.
+    for d in deals:
+        _st = d.get("cue_state") or {}
+        for _th in ("pics", "triv"):
+            for _k in _cust2_waiting(_th, _st)[:-1]:
+                cur.execute("select cue_state->%s from deals where id=%s", (_k, d["id"]))
+                _live = (cur.fetchone() or [None])[0]
+                if SEND and (not isinstance(_live, dict) or _live.get("sent") or _live.get("_sending")): continue
+                _st[_k] = {**_st[_k], "cancelled": True, "cancelled_reason": "replaced by a newer request"}
+                print("  replaced queued %s for %s - a newer request is waiting" % (_k, d["id"][:8]))
+                if SEND: _save_cue(cur, d["id"], _st, _k)
 
     # CLIENT CADENCE WINDOW (Simon 2026-07-04): only send the due-today client emails between
     # 9am and 9pm Eastern. Send-now, the trivia/photo notifications, self gig check-ins and the
@@ -2642,7 +2695,7 @@ def main():
             if show + datetime.timedelta(days=off) != TOMORROW: continue
             e = st.get(key) or {}
             if e.get("sent") or e.get("cancelled"): continue
-            if e.get("pending_approval"): continue     # waiting for his approval, so not sending itself
+            if _cust2_waiting(CUST_THREADS[key], st): continue   # it will replace that one in the queue
             if _cust2_suppressed(key, d, st, today=TOMORROW): continue
             t = TPL.get(key)
             if not t: continue                      # template missing or inactive -> nothing sends
